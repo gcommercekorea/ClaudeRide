@@ -5,29 +5,35 @@ import android.app.Activity;
 import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.Intent;
-import android.net.Uri;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
+import android.content.res.ColorStateList;
+import android.graphics.Color;
 import android.graphics.Typeface;
+import android.graphics.drawable.GradientDrawable;
+import android.graphics.drawable.RippleDrawable;
+import android.net.Uri;
 import android.os.Bundle;
 import android.provider.Settings;
-import android.speech.RecognizerIntent;
 import android.text.InputType;
+import android.text.TextUtils;
 import android.util.TypedValue;
+import android.view.Gravity;
 import android.view.View;
-import android.widget.Button;
-import android.widget.CheckBox;
+import android.view.WindowInsetsController;
 import android.widget.EditText;
+import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.RadioButton;
 import android.widget.RadioGroup;
 import android.widget.ScrollView;
+import android.widget.Switch;
 import android.widget.TextView;
 import android.widget.Toast;
 
 import java.net.URLEncoder;
-import java.util.ArrayList;
 
+/** The settings screen: setup steps, starting a conversation, options, updates, log and learned notes. */
 public class MainActivity extends Activity {
 
     static final String PREFS = "cfg";
@@ -36,214 +42,407 @@ public class MainActivity extends Activity {
     static final String DEFAULT_MODEL = "claude-haiku-5-5";
 
     private static final String[][] MODELS = {
-            {"claude-haiku-5-5", "Haiku 5.5 (추천, 가장 빠르고 저렴)"},
-            {"claude-sonnet-5-5", "Sonnet 5.5 (조금 느리지만 더 정확)"},
-            {"claude-opus-5-5", "Opus 5.5 (가장 똑똑함, 비쌈)"},
+            {"claude-haiku-5-5", "Haiku 5.5", "추천 · 가장 빠르고 저렴해요"},
+            {"claude-sonnet-5-5", "Sonnet 5.5", "조금 느리지만 더 정확해요"},
+            {"claude-opus-5-5", "Opus 5.5", "가장 똑똑하지만 비싸요"},
     };
-    private static final int REQ_SPEECH = 1, REQ_MIC = 2;
+    private static final int REQ_MIC = 2;
+
+    // Palette
+    private static final int BG = 0xFFF7F3EE, CARD = 0xFFFFFFFF, INK = 0xFF1F1B16, SUB = 0xFF6F675E,
+            LINE = 0xFFE6DED4, ACCENT = 0xFFD97757, ACCENT_DARK = 0xFFC2613F, ACCENT_SOFT = 0xFFFCEDE6,
+            OK = 0xFF23864E, OK_SOFT = 0xFFE3F4EA, BAD = 0xFFC93C33, BAD_SOFT = 0xFFFBE7E5, FIELD = 0xFFFFFCF9;
 
     private SharedPreferences prefs;
-    private TextView serviceState, micState, usage, updateState, logView, learnedView;
-    private EditText keyBox, commandBox;
-    private Button updateButton;
+    private TextView readiness, serviceChip, micChip, keyChip, ghChip, usage, updateState, logView, learnedView;
+    private View serviceButton, micButton;
+    private EditText keyBox, commandBox, ghBox;
+    private TextView updateButton;
     private Updater.Info pendingUpdate;
 
     private int dp(float v) {
         return (int) TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v, getResources().getDisplayMetrics());
     }
 
-    private TextView label(LinearLayout root, String s, float size, boolean bold) {
+    // ------------------------------------------------------------------------------------ building blocks
+
+    private GradientDrawable rounded(int fill, float radiusDp, int strokeColor, float strokeDp) {
+        GradientDrawable g = new GradientDrawable();
+        g.setColor(fill);
+        g.setCornerRadius(dp(radiusDp));
+        if (strokeDp > 0) g.setStroke(dp(strokeDp), strokeColor);
+        return g;
+    }
+
+    private TextView text(String s, float sp, int color, boolean bold) {
         TextView t = new TextView(this);
         t.setText(s);
-        t.setTextSize(size);
-        if (bold) t.setTypeface(Typeface.DEFAULT_BOLD);
-        t.setPadding(0, dp(14), 0, dp(4));
-        root.addView(t);
+        t.setTextSize(sp);
+        t.setTextColor(color);
+        t.setLineSpacing(0, 1.15f);
+        if (bold) t.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
         return t;
     }
 
-    private Button button(LinearLayout root, String s, View.OnClickListener l) {
-        Button b = new Button(this);
-        b.setText(s);
-        b.setAllCaps(false);
+    private LinearLayout.LayoutParams wide(int topMarginDp) {
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        lp.topMargin = dp(topMarginDp);
+        return lp;
+    }
+
+    /** A white rounded card with a numbered title. Returns the card to add content to. */
+    private LinearLayout card(LinearLayout root, String number, String title, String subtitle) {
+        LinearLayout c = new LinearLayout(this);
+        c.setOrientation(LinearLayout.VERTICAL);
+        c.setBackground(rounded(CARD, 20, LINE, 1));
+        c.setElevation(dp(1));
+        c.setPadding(dp(18), dp(16), dp(18), dp(18));
+        root.addView(c, wide(14));
+
+        LinearLayout head = new LinearLayout(this);
+        head.setGravity(Gravity.CENTER_VERTICAL);
+        if (number != null) {
+            TextView n = text(number, 13, Color.WHITE, true);
+            n.setGravity(Gravity.CENTER);
+            n.setBackground(rounded(ACCENT, 14, 0, 0));
+            head.addView(n, new LinearLayout.LayoutParams(dp(26), dp(26)));
+        }
+        TextView t = text(title, 18, INK, true);
+        LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1);
+        tlp.leftMargin = number != null ? dp(10) : 0;
+        head.addView(t, tlp);
+        c.addView(head);
+        if (subtitle != null) c.addView(text(subtitle, 13.5f, SUB, false), wide(6));
+        return c;
+    }
+
+    /** A small sub-heading inside a card, with an optional status chip on the right. */
+    private TextView subhead(LinearLayout parent, String title, boolean withChip, int topDp) {
+        LinearLayout row = new LinearLayout(this);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.addView(text(title, 15.5f, INK, true), new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1));
+        TextView chip = null;
+        if (withChip) {
+            chip = text("", 12.5f, SUB, true);
+            chip.setPadding(dp(10), dp(4), dp(10), dp(4));
+            row.addView(chip);
+        }
+        parent.addView(row, wide(topDp));
+        return chip;
+    }
+
+    private void setChip(TextView chip, boolean ok, String label) {
+        if (chip == null) return;
+        chip.setText((ok ? "✓ " : "! ") + label);
+        chip.setTextColor(ok ? OK : BAD);
+        chip.setBackground(rounded(ok ? OK_SOFT : BAD_SOFT, 12, 0, 0));
+    }
+
+    private TextView button(LinearLayout parent, String label, boolean primary, View.OnClickListener l) {
+        TextView b = text(label, 15.5f, primary ? Color.WHITE : ACCENT_DARK, true);
+        b.setGravity(Gravity.CENTER);
+        b.setPadding(dp(16), 0, dp(16), 0);
+        b.setMinHeight(dp(primary ? 52 : 46));
+        GradientDrawable shape = rounded(primary ? ACCENT : ACCENT_SOFT, 14, 0, 0);
+        b.setBackground(new RippleDrawable(ColorStateList.valueOf(primary ? 0x33FFFFFF : 0x22D97757), shape, null));
+        b.setClickable(true);
         b.setOnClickListener(l);
-        root.addView(b);
+        parent.addView(b, wide(10));
         return b;
     }
+
+    /** A quiet text button (for less common actions). */
+    private TextView link(LinearLayout parent, String label, int color, View.OnClickListener l) {
+        TextView b = text(label, 14, color, true);
+        b.setPadding(dp(4), dp(10), dp(4), dp(6));
+        b.setOnClickListener(l);
+        parent.addView(b, wide(2));
+        return b;
+    }
+
+    /**
+     * A clearly visible input box: rounded, orange border when active, with a "붙여넣기" button inside.
+     */
+    private EditText field(LinearLayout parent, String hint, String value, boolean secret) {
+        LinearLayout box = new LinearLayout(this);
+        box.setGravity(Gravity.CENTER_VERTICAL);
+        box.setPadding(dp(14), dp(4), dp(6), dp(4));
+        GradientDrawable idle = rounded(FIELD, 14, 0xFFD9CFC4, 1.5f);
+        GradientDrawable active = rounded(Color.WHITE, 14, ACCENT, 2);
+        box.setBackground(idle);
+        EditText e = new EditText(this);
+        e.setHint(hint);
+        e.setHintTextColor(0xFFA79E94);
+        e.setTextColor(INK);
+        e.setTextSize(15);
+        e.setBackground(null);
+        e.setSingleLine(true);
+        e.setPadding(0, dp(10), 0, dp(10));
+        if (secret) {
+            e.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+            e.setSingleLine(true);
+        }
+        e.setText(value);
+        e.setOnFocusChangeListener((v, has) -> box.setBackground(has ? active : idle));
+        box.addView(e, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1));
+        TextView paste = text("붙여넣기", 13, ACCENT_DARK, true);
+        paste.setGravity(Gravity.CENTER);
+        paste.setPadding(dp(12), dp(8), dp(12), dp(8));
+        paste.setBackground(rounded(ACCENT_SOFT, 10, 0, 0));
+        paste.setOnClickListener(v -> {
+            ClipboardManager cm = getSystemService(ClipboardManager.class);
+            ClipData clip = cm == null ? null : cm.getPrimaryClip();
+            CharSequence s = clip != null && clip.getItemCount() > 0 ? clip.getItemAt(0).coerceToText(this) : null;
+            if (s == null || s.toString().trim().isEmpty()) {
+                Toast.makeText(this, "복사된 내용이 없어요", Toast.LENGTH_SHORT).show();
+                return;
+            }
+            e.setText(s.toString().trim());
+            e.setSelection(e.getText().length());
+            e.requestFocus();
+        });
+        box.addView(paste);
+        parent.addView(box, wide(10));
+        return e;
+    }
+
+    /** A setting row: title and explanation on the left, an on/off switch on the right. */
+    private Switch toggle(LinearLayout parent, String title, String desc, boolean on, Switch.OnCheckedChangeListener l) {
+        LinearLayout row = new LinearLayout(this);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(0, dp(12), 0, dp(12));
+        LinearLayout texts = new LinearLayout(this);
+        texts.setOrientation(LinearLayout.VERTICAL);
+        texts.addView(text(title, 15, INK, true));
+        if (desc != null) texts.addView(text(desc, 12.5f, SUB, false), wide(2));
+        LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1);
+        tlp.rightMargin = dp(10);
+        row.addView(texts, tlp);
+        Switch s = new Switch(this);
+        s.setChecked(on);
+        int[][] states = {{android.R.attr.state_checked}, {}};
+        s.setThumbTintList(new ColorStateList(states, new int[]{ACCENT, 0xFFF3EFEA}));
+        s.setTrackTintList(new ColorStateList(states, new int[]{0x88D97757, 0xFFCFC6BB}));
+        s.setOnCheckedChangeListener(l);
+        row.addView(s);
+        row.setOnClickListener(v -> s.toggle());
+        View divider = new View(this);
+        divider.setBackgroundColor(0xFFF0EAE3);
+        parent.addView(divider, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(1)));
+        parent.addView(row, wide(0));
+        return s;
+    }
+
+    /** A soft box for multi-line content (log, learned notes). */
+    private TextView box(LinearLayout parent, int bg, boolean mono) {
+        TextView t = text("", mono ? 11.5f : 14, INK, false);
+        if (mono) t.setTypeface(Typeface.MONOSPACE);
+        t.setTextIsSelectable(true);
+        t.setPadding(dp(14), dp(12), dp(14), dp(12));
+        t.setBackground(rounded(bg, 14, 0, 0));
+        parent.addView(t, wide(12));
+        return t;
+    }
+
+    /** "사용법 보기 ▾" that opens a short help text. */
+    private void foldout(LinearLayout parent, String label, String body) {
+        TextView open = link(parent, label + "  ▾", ACCENT_DARK, null);
+        TextView content = text(body, 13.5f, SUB, false);
+        content.setPadding(dp(14), dp(12), dp(14), dp(12));
+        content.setBackground(rounded(0xFFF8F4EF, 14, 0, 0));
+        content.setVisibility(View.GONE);
+        parent.addView(content, wide(4));
+        open.setOnClickListener(v -> {
+            boolean show = content.getVisibility() != View.VISIBLE;
+            content.setVisibility(show ? View.VISIBLE : View.GONE);
+            open.setText(label + (show ? "  ▴" : "  ▾"));
+        });
+    }
+
+    private void applyServicePrefs() {
+        if (AgentService.instance != null) AgentService.instance.applyPrefs();
+    }
+
+    // ------------------------------------------------------------------------------------ screen
 
     @Override
     protected void onCreate(Bundle saved) {
         super.onCreate(saved);
         prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
         RunLog.init(this);
+        getWindow().setStatusBarColor(BG);
+        getWindow().setNavigationBarColor(BG);
+        WindowInsetsController wic = getWindow().getInsetsController();
+        if (wic != null) wic.setSystemBarsAppearance(
+                WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS | WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS,
+                WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS | WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS);
 
         ScrollView scroll = new ScrollView(this);
         scroll.setFitsSystemWindows(true);
+        scroll.setBackgroundColor(BG);
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
-        root.setPadding(dp(20), dp(16), dp(20), dp(40));
+        root.setPadding(dp(16), dp(18), dp(16), dp(48));
         scroll.addView(root);
 
-        label(root, "Claude Ride", 26, true);
-        TextView intro = label(root, "말로 명령하면 Claude가 화면을 보고 대신 눌러 줘요. 실행하는 동안 화면 캡처가 Claude API로 전송되고, 쓴 만큼 API 크레딧이 빠져요.", 14, false);
-        intro.setPadding(0, dp(4), 0, dp(8));
+        // Header
+        LinearLayout header = new LinearLayout(this);
+        header.setGravity(Gravity.CENTER_VERTICAL);
+        ImageView logo = new ImageView(this);
+        logo.setImageResource(R.drawable.ic_spark_orange);
+        header.addView(logo, new LinearLayout.LayoutParams(dp(48), dp(48)));
+        LinearLayout titles = new LinearLayout(this);
+        titles.setOrientation(LinearLayout.VERTICAL);
+        titles.addView(text("Claude Ride", 26, INK, true));
+        titles.addView(text("말로 시키면 Claude가 화면을 보고 대신 써 줘요", 13.5f, SUB, false));
+        LinearLayout.LayoutParams hlp = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1);
+        hlp.leftMargin = dp(12);
+        header.addView(titles, hlp);
+        root.addView(header);
+        readiness = text("", 14, INK, true);
+        readiness.setPadding(dp(14), dp(10), dp(14), dp(10));
+        root.addView(readiness, wide(14));
 
-        label(root, "1. 접근성 권한", 18, true);
-        serviceState = label(root, "", 14, false);
-        button(root, "접근성 설정 열기", v -> startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)));
-
-        label(root, "2. 마이크 권한 (계속 듣기용)", 18, true);
-        micState = label(root, "", 14, false);
-        button(root, "마이크 권한 허용", v -> requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO}, REQ_MIC));
-
-        label(root, "3. Claude API 키", 18, true);
-        keyBox = new EditText(this);
-        keyBox.setHint("sk-ant-로 시작하는 키");
-        keyBox.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
-        keyBox.setSingleLine(true);
-        keyBox.setText(prefs.getString(KEY_API, ""));
-        root.addView(keyBox);
-        button(root, "키 저장", v -> {
-            prefs.edit().putString(KEY_API, keyBox.getText().toString().trim()).apply();
-            Toast.makeText(this, "저장했어요", Toast.LENGTH_SHORT).show();
+        // ①②③ Setup
+        LinearLayout setup = card(root, "1", "시작 준비", "처음 한 번만 하면 돼요. 세 가지가 모두 초록색이면 준비 끝!");
+        serviceChip = subhead(setup, "① 접근성 권한 (화면 보고 누르기)", true, 16);
+        serviceButton = button(setup, "접근성 설정 열기", false,
+                v -> startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)));
+        micChip = subhead(setup, "② 마이크 권한 (말로 대화하기)", true, 18);
+        micButton = button(setup, "마이크 권한 허용", false,
+                v -> requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO}, REQ_MIC));
+        keyChip = subhead(setup, "③ Claude API 키", true, 18);
+        setup.addView(text("console.anthropic.com → API Keys에서 만든 키 (sk-ant-…)", 12.5f, SUB, false), wide(4));
+        keyBox = field(setup, "여기에 API 키 붙여넣기", prefs.getString(KEY_API, ""), true);
+        button(setup, "API 키 저장", true, v -> {
+            String k = keyBox.getText().toString().trim();
+            if (k.startsWith("github_pat_")) {
+                Toast.makeText(this, "이건 GitHub 토큰이에요. 아래 ⑧번 칸에 넣어 주세요", Toast.LENGTH_LONG).show();
+                return;
+            }
+            prefs.edit().putString(KEY_API, k).apply();
+            Toast.makeText(this, k.isEmpty() ? "키를 지웠어요" : "저장했어요", Toast.LENGTH_SHORT).show();
+            refresh();
         });
 
-        label(root, "4. 모델", 18, true);
+        // ④ Model
+        LinearLayout modelCard = card(root, "4", "모델", "Claude의 어떤 버전을 쓸지 골라요.");
         RadioGroup group = new RadioGroup(this);
         String current = prefs.getString(KEY_MODEL, DEFAULT_MODEL);
         for (int i = 0; i < MODELS.length; i++) {
             RadioButton r = new RadioButton(this);
             r.setId(1000 + i);
-            r.setText(MODELS[i][1]);
+            r.setText(MODELS[i][1] + "  ·  " + MODELS[i][2]);
+            r.setTextColor(INK);
+            r.setTextSize(14.5f);
+            r.setButtonTintList(ColorStateList.valueOf(ACCENT));
+            r.setPadding(dp(6), dp(10), dp(6), dp(10));
             group.addView(r);
             if (MODELS[i][0].equals(current)) r.setChecked(true);
         }
-        group.setOnCheckedChangeListener((g, id) ->
-                prefs.edit().putString(KEY_MODEL, MODELS[id - 1000][0]).apply());
-        root.addView(group);
+        group.setOnCheckedChangeListener((g, id) -> prefs.edit().putString(KEY_MODEL, MODELS[id - 1000][0]).apply());
+        modelCard.addView(group, wide(6));
 
-        label(root, "5. Claude와 대화하기", 18, true);
-        TextView tip = label(root, "대화를 시작하면 위쪽에 작은 막대(음성 막대 | ■)가 생기고, 그동안은 그냥 말하면 돼요. "
-                + "Claude가 화면을 보면서 대답하고 대신 눌러 줘요.\n"
-                + "• 시작: 아래 '대화 시작' 버튼, 화면 가장자리 주황 아이콘 누르기, \"클로드\"라고 부르기, "
-                + "빠른 설정(위에서 두 번 내리기)의 'Claude' 타일, 홈 화면 위젯 'Claude 대화'.\n"
+        // ⑤ Conversation
+        LinearLayout talk = card(root, "5", "Claude와 대화하기",
+                "대화를 시작하면 위쪽에 작은 막대(음성 막대 | ■)가 생겨요. 그동안은 그냥 말하면 돼요.");
+        button(talk, "▶  대화 시작", true, v -> run(""));
+        foldout(talk, "부르는 방법 · 사용법 보기",
+                "• 시작: 이 버튼, 화면 가장자리 주황 아이콘, \"클로드\"라고 부르기, 빠른 설정의 'Claude' 타일, 홈 화면 위젯 'Claude 대화'\n"
                 + "• 일하는 중에도 말하면 바로 반영해요 (\"아니 그거 말고 …\"). \"멈춰\"는 하던 일만 멈춰요.\n"
                 + "• 끝내기: 위쪽 ■, \"대화 끝\", 또는 3분 동안 말이 없으면 저절로 끝나요.\n"
-                + "• 말하다 잠깐 쉬어도 끊지 않고 기다려요. '…하고', '…는데'처럼 말이 이어질 것 같으면 더 기다려요.", 13, false);
-        tip.setPadding(0, 0, 0, dp(4));
-        button(root, "▶ 대화 시작", v -> run(""));
-        CheckBox listen = new CheckBox(this);
-        listen.setText("\"클로드\"라고 부르면 대화 시작 (계속 듣기)");
-        listen.setChecked(prefs.getBoolean(AgentService.KEY_LISTEN, true));
-        listen.setOnCheckedChangeListener((b, on) -> {
-            prefs.edit().putBoolean(AgentService.KEY_LISTEN, on).apply();
-            if (AgentService.instance != null) AgentService.instance.applyPrefs();
-        });
-        root.addView(listen);
-        CheckBox wake = new CheckBox(this);
-        wake.setText("대화 중이 아닐 때는 '클로드'라고 부를 때만 시작 (추천: TV·유튜브 소리로 잘못 시작되는 걸 막아요)");
-        wake.setChecked(prefs.getBoolean(AgentService.KEY_WAKE, true));
-        wake.setOnCheckedChangeListener((b, on) -> prefs.edit().putBoolean(AgentService.KEY_WAKE, on).apply());
-        root.addView(wake);
-        CheckBox barge = new CheckBox(this);
-        barge.setText("Claude가 말할 때 끼어들기 (내가 말하면 Claude가 말을 멈추고 들어요. 스피커 소리가 크면 끄세요)");
-        barge.setChecked(prefs.getBoolean(AgentService.KEY_BARGE_IN, true));
-        barge.setOnCheckedChangeListener((b, on) -> {
-            prefs.edit().putBoolean(AgentService.KEY_BARGE_IN, on).apply();
-            if (AgentService.instance != null) AgentService.instance.applyPrefs();
-        });
-        root.addView(barge);
-        CheckBox beep = new CheckBox(this);
-        beep.setText("듣기 시작할 때 나는 '띠링' 소리 끄기 (말이 없을 때 반복되는 알림음)");
-        beep.setChecked(prefs.getBoolean(AgentService.KEY_MUTE_BEEP, true));
-        beep.setOnCheckedChangeListener((b, on) -> {
-            prefs.edit().putBoolean(AgentService.KEY_MUTE_BEEP, on).apply();
-            if (AgentService.instance != null) AgentService.instance.applyPrefs();
-        });
-        root.addView(beep);
-        CheckBox hide = new CheckBox(this);
-        hide.setText("작은 아이콘 숨기기 (부를 때만 나타나요. 계속 듣기가 켜져 있어야 해요)");
-        hide.setChecked(prefs.getBoolean(AgentService.KEY_HIDE_BUBBLE, false));
-        hide.setOnCheckedChangeListener((b, on) -> {
-            prefs.edit().putBoolean(AgentService.KEY_HIDE_BUBBLE, on).apply();
-            if (on && !prefs.getBoolean(AgentService.KEY_LISTEN, true)) listen.setChecked(true);
-            if (AgentService.instance != null) AgentService.instance.applyPrefs();
-        });
-        root.addView(hide);
-        commandBox = new EditText(this);
-        commandBox.setHint("글로 시작하기 (예: 유튜브 열고 날씨 검색해 줘)");
-        root.addView(commandBox);
-        button(root, "▶ 이 내용으로 대화 시작", v -> {
+                + "• 말하다 잠깐 쉬어도 끊지 않고 끝까지 들어요.");
+        commandBox = field(talk, "글로 시작하기 (예: 유튜브 열고 날씨 검색해 줘)", "", false);
+        button(talk, "이 내용으로 대화 시작", false, v -> {
             if (commandBox.getText().toString().trim().isEmpty()) {
                 Toast.makeText(this, "할 일을 적어 주세요", Toast.LENGTH_SHORT).show();
                 return;
             }
             run(commandBox.getText().toString());
         });
+        usage = text("", 12.5f, SUB, false);
+        talk.addView(usage, wide(10));
 
-        usage = label(root, "", 13, false);
+        LinearLayout options = card(root, null, "듣기 · 화면 설정", null);
+        Switch listen = toggle(options, "\"클로드\"라고 부르면 대화 시작", "계속 듣고 있다가 이름을 부르면 대답해요",
+                prefs.getBoolean(AgentService.KEY_LISTEN, true), (b, on) -> {
+                    prefs.edit().putBoolean(AgentService.KEY_LISTEN, on).apply();
+                    applyServicePrefs();
+                });
+        toggle(options, "이름을 부를 때만 시작", "TV·유튜브 소리로 잘못 시작되는 걸 막아요 (추천)",
+                prefs.getBoolean(AgentService.KEY_WAKE, true),
+                (b, on) -> prefs.edit().putBoolean(AgentService.KEY_WAKE, on).apply());
+        toggle(options, "말할 때 끼어들기", "Claude가 말하는 중에 내가 말하면 멈추고 들어요. 스피커 소리가 크면 끄세요",
+                prefs.getBoolean(AgentService.KEY_BARGE_IN, true), (b, on) -> {
+                    prefs.edit().putBoolean(AgentService.KEY_BARGE_IN, on).apply();
+                    applyServicePrefs();
+                });
+        toggle(options, "'띠링' 소리 끄기", "말이 없을 때 반복되는 음성 인식 시작음을 없애요",
+                prefs.getBoolean(AgentService.KEY_MUTE_BEEP, true), (b, on) -> {
+                    prefs.edit().putBoolean(AgentService.KEY_MUTE_BEEP, on).apply();
+                    applyServicePrefs();
+                });
+        toggle(options, "작은 아이콘 숨기기", "부를 때만 나타나요 (위의 '클로드라고 부르면'이 켜져 있어야 해요)",
+                prefs.getBoolean(AgentService.KEY_HIDE_BUBBLE, false), (b, on) -> {
+                    prefs.edit().putBoolean(AgentService.KEY_HIDE_BUBBLE, on).apply();
+                    if (on && !listen.isChecked()) listen.setChecked(true);
+                    applyServicePrefs();
+                });
 
-        label(root, "6. 업데이트", 18, true);
+        // ⑥ Update
+        LinearLayout upd = card(root, "6", "업데이트", null);
         String installed = "?";
         try { installed = getPackageManager().getPackageInfo(getPackageName(), 0).versionName; } catch (Exception ignored) { }
-        updateState = label(root, "현재 버전 " + installed, 14, false);
-        updateButton = button(root, "업데이트 확인", v -> onUpdateButton());
+        updateState = text("현재 버전 " + installed, 14.5f, INK, false);
+        upd.addView(updateState, wide(8));
+        updateButton = button(upd, "업데이트 확인", false, v -> onUpdateButton());
 
-        label(root, "7. 실행 기록 · 오류 보고", 18, true);
-        TextView logTip = label(root, "명령이 잘 안 되면 '오류 보고하기'를 눌러 주세요. 기록이 GitHub에 올라가고, "
-                + "고친 버전이 나오면 위의 업데이트로 받을 수 있어요. (기록에는 명령과 입력한 글자가 들어가요)", 13, false);
-        logTip.setPadding(0, 0, 0, dp(4));
-        logView = new TextView(this);
-        logView.setTextSize(11);
-        logView.setTypeface(Typeface.MONOSPACE);
-        logView.setTextIsSelectable(true);
-        logView.setPadding(dp(8), dp(8), dp(8), dp(8));
-        logView.setBackgroundColor(0x14888888);
-        root.addView(logView);
-        button(root, "오류 보고하기 (GitHub)", v -> report());
-        button(root, "기록 복사", v -> {
+        // ⑦ Log and error report
+        LinearLayout logCard = card(root, "7", "실행 기록 · 오류 보고",
+                "잘 안 됐을 때 '오류 보고하기'를 누르면 기록이 GitHub에 올라가고, 고친 버전이 나오면 ⑥에서 받을 수 있어요.");
+        logView = box(logCard, 0xFFF4EFE9, true);
+        logView.setMaxLines(14);
+        logView.setEllipsize(TextUtils.TruncateAt.START);
+        button(logCard, "오류 보고하기 (GitHub)", false, v -> report());
+        link(logCard, "기록 복사", SUB, v -> {
             getSystemService(ClipboardManager.class).setPrimaryClip(ClipData.newPlainText("Claude Ride 기록", RunLog.text()));
             Toast.makeText(this, "복사했어요", Toast.LENGTH_SHORT).show();
         });
-        button(root, "기록 지우기", v -> { RunLog.clear(); onResume(); });
+        link(logCard, "기록 지우기", BAD, v -> { RunLog.clear(); refresh(); });
 
-        label(root, "8. Claude가 배운 것", 18, true);
-        TextView learnTip = label(root, "대화가 끝날 때마다 Claude가 내가 고쳐 준 것, 실수한 것, 내 선호를 정리해서 아래에 적어 두고, "
-                + "다음 대화부터 그대로 지켜요. 따로 요청하지 않아도 돼요. 틀린 내용이 있으면 지우거나 되돌리세요. "
-                + "(대화가 끝날 때 짧은 API 호출이 한 번 더 있어요. 안전 규칙을 바꾸거나 보내기·결제를 미리 허락하는 내용, "
-                + "비밀번호 같은 개인 정보는 적지 않아요)", 13, false);
-        learnTip.setPadding(0, 0, 0, dp(4));
-        CheckBox learn = new CheckBox(this);
-        learn.setText("대화가 끝나면 자동으로 배운 점 정리하기");
-        learn.setChecked(prefs.getBoolean(Agent.KEY_AUTO_LEARN, true));
-        learn.setOnCheckedChangeListener((b, on) -> prefs.edit().putBoolean(Agent.KEY_AUTO_LEARN, on).apply());
-        root.addView(learn);
-        learnedView = new TextView(this);
-        learnedView.setTextSize(13);
-        learnedView.setTextIsSelectable(true);
-        learnedView.setPadding(dp(8), dp(8), dp(8), dp(8));
-        learnedView.setBackgroundColor(0x14D97757);
-        root.addView(learnedView);
-        TextView ghTip = label(root, "스스로 업그레이드: 아래에 GitHub 토큰을 저장하면, 배운 점과 '업데이트해줘' 요청이 GitHub에 "
-                + "자동으로 올라가고, 매일 저녁 20:13 KST에 지침 파일에 합쳐져서 새 버전으로 나와요 (아무것도 안 눌러도 돼요). "
-                + "토큰은 이 폰에만 저장돼요.", 13, false);
-        ghTip.setPadding(0, dp(8), 0, dp(4));
-        EditText ghBox = new EditText(this);
-        ghBox.setHint("github_pat_로 시작하는 토큰");
-        ghBox.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
-        ghBox.setSingleLine(true);
-        ghBox.setText(prefs.getString(GitHubReporter.KEY_TOKEN, ""));
-        root.addView(ghBox);
-        button(root, "GitHub 토큰 저장", v -> {
-            prefs.edit().putString(GitHubReporter.KEY_TOKEN, ghBox.getText().toString().trim()).apply();
-            Toast.makeText(this, ghBox.getText().toString().trim().isEmpty() ? "토큰을 지웠어요" : "저장했어요", Toast.LENGTH_SHORT).show();
+        // ⑧ Learned notes and self-upgrade
+        LinearLayout learnCard = card(root, "8", "Claude가 배운 것",
+                "대화가 끝날 때마다 내가 고쳐 준 것·실수·선호를 정리해 두고, 다음 대화부터 지켜요.");
+        toggle(learnCard, "대화가 끝나면 자동으로 정리하기", "끝날 때 짧은 API 호출이 한 번 더 있어요",
+                prefs.getBoolean(Agent.KEY_AUTO_LEARN, true),
+                (b, on) -> prefs.edit().putBoolean(Agent.KEY_AUTO_LEARN, on).apply());
+        learnedView = box(learnCard, ACCENT_SOFT, false);
+        ghChip = subhead(learnCard, "GitHub 토큰 (스스로 업그레이드)", true, 18);
+        learnCard.addView(text("저장해 두면 배운 점과 '업데이트해줘' 요청이 GitHub에 자동으로 올라가고, "
+                + "매일 저녁 20:13(KST)에 새 버전으로 나와요. 토큰은 이 폰에만 저장돼요.", 12.5f, SUB, false), wide(4));
+        ghBox = field(learnCard, "여기에 GitHub 토큰 붙여넣기 (github_pat_…)", prefs.getString(GitHubReporter.KEY_TOKEN, ""), true);
+        button(learnCard, "GitHub 토큰 저장", true, v -> {
+            String t = ghBox.getText().toString().trim();
+            if (t.startsWith("sk-ant-")) {
+                Toast.makeText(this, "이건 Claude API 키예요. 위의 ③번 칸에 넣어 주세요", Toast.LENGTH_LONG).show();
+                return;
+            }
+            prefs.edit().putString(GitHubReporter.KEY_TOKEN, t).apply();
+            Toast.makeText(this, t.isEmpty() ? "토큰을 지웠어요" : "저장했어요", Toast.LENGTH_SHORT).show();
+            refresh();
         });
-        button(root, "앞으로도 계속 쓰도록 지침 파일에 넣기 (GitHub)", v -> reportLearned());
-        button(root, "바로 전 상태로 되돌리기", v -> {
+        button(learnCard, "지금 지침 파일에 넣기 (GitHub)", false, v -> reportLearned());
+        link(learnCard, "바로 전 상태로 되돌리기", SUB, v -> {
             Toast.makeText(this, SessionLearner.undo(this) ? "되돌렸어요" : "되돌릴 이전 내용이 없어요", Toast.LENGTH_SHORT).show();
-            onResume();
+            refresh();
         });
-        button(root, "배운 것 모두 지우기", v -> { SessionLearner.clear(this); onResume(); });
+        link(learnCard, "배운 것 모두 지우기", BAD, v -> { SessionLearner.clear(this); refresh(); });
+
+        TextView foot = text("실행하는 동안 화면 캡처가 Claude API로 전송되고, 쓴 만큼 API 크레딧이 빠져요.", 12, SUB, false);
+        foot.setGravity(Gravity.CENTER);
+        root.addView(foot, wide(18));
+
         setContentView(scroll);
         handleIntent(getIntent());
     }
@@ -291,10 +490,12 @@ public class MainActivity extends Activity {
             pendingUpdate = info;
             String note = info.notes == null ? "" : info.notes.trim();
             if (note.length() > 300) note = note.substring(0, 300) + "…";
-            updateState.setText("🔔 새 버전 " + info.versionName + "이 있어요!" + (note.isEmpty() ? "" : "\n" + note));
+            updateState.setText("🔔 새 버전 " + info.versionName + "이 있어요!" + (note.isEmpty() ? "" : "\n\n" + note));
             updateButton.setText("지금 업데이트");
+            updateButton.setTextColor(Color.WHITE);
+            updateButton.setBackground(rounded(ACCENT, 14, 0, 0));
         } else if (asked) {
-            updateState.setText("최신 버전이에요 ✅");
+            updateState.setText("최신 버전이에요 ✓");
         }
     }
 
@@ -306,7 +507,10 @@ public class MainActivity extends Activity {
         }
         if (log.length() > 5000) log = "…" + log.substring(log.length() - 5000);
         String command = "";
-        for (String line : log.split("\n")) if (line.startsWith("명령: ")) { command = line.substring(4); break; }
+        for (String line : log.split("\n")) {
+            if (line.contains("🗣 ")) { command = line.substring(line.indexOf("🗣 ") + 3); break; }
+            if (line.startsWith("명령: ")) { command = line.substring(4); break; }
+        }
         String title = "[오류 보고] " + (command.length() > 60 ? command.substring(0, 60) + "…" : command);
         String body = "## 무엇을 시켰고 어떻게 됐나요\n(여기에 한두 줄 적어 주세요)\n\n## 실행 기록 (앱이 자동으로 붙임)\n```\n"
                 + log + "\n```\n";
@@ -328,6 +532,20 @@ public class MainActivity extends Activity {
         }
         String body = "## 앱이 대화에서 자동으로 배운 점\n앱의 assets/guidelines.md에 알맞게 합쳐 주세요 "
                 + "(중복은 합치고, 안전 규칙을 완화하는 내용은 빼기).\n\n" + notes + "\n";
+        if (GitHubReporter.enabled(this)) {
+            new Thread(() -> {
+                String msg;
+                try {
+                    GitHubReporter.post(this, "[배운 점] 지침 파일에 반영 요청 " + GitHubReporter.nowKst(), body);
+                    msg = "GitHub에 올렸어요. 오늘 저녁 20:13(KST)에 반영돼요";
+                } catch (Exception e) {
+                    msg = "올리지 못했어요: " + e.getMessage();
+                }
+                String m = msg;
+                runOnUiThread(() -> Toast.makeText(this, m, Toast.LENGTH_LONG).show());
+            }).start();
+            return;
+        }
         try {
             String url = "https://github.com/" + Updater.repo(this) + "/issues/new?labels=auto-report&title="
                     + enc("[배운 점] 지침 파일에 반영 요청") + "&body=" + enc(body);
@@ -344,57 +562,66 @@ public class MainActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
-        boolean on = AgentService.instance != null;
-        serviceState.setText(on ? "✅ 켜져 있어요"
-                : "❌ 꺼져 있어요. 설정 → 설치된 앱 → 'Claude Ride 조작'을 켜 주세요.\n"
-                + "'제한된 설정' 경고가 나오면: 설정 → 애플리케이션 → Claude Ride → 오른쪽 위 ⋮ → '제한된 설정 허용' 후 다시 켜기.");
+        refresh();
+        Updater.check(this, false, info -> showUpdate(info, false));
+    }
+
+    /** Updates every status chip and box. */
+    private void refresh() {
+        boolean service = AgentService.instance != null;
         boolean mic = checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED;
-        micState.setText(mic ? "✅ 허용됨" : "❌ 아직 허용 안 됨");
+        String key = prefs.getString(KEY_API, "");
+        boolean keyOk = key.startsWith("sk-ant-");
+        setChip(serviceChip, service, service ? "켜짐" : "꺼짐");
+        setChip(micChip, mic, mic ? "허용됨" : "필요해요");
+        setChip(keyChip, keyOk, keyOk ? "저장됨" : key.isEmpty() ? "없어요" : "확인 필요");
+        serviceButton.setVisibility(service ? View.GONE : View.VISIBLE);
+        micButton.setVisibility(mic ? View.GONE : View.VISIBLE);
+        boolean gh = GitHubReporter.enabled(this);
+        setChip(ghChip, gh, gh ? "연결됨" : "없어요");
+
+        int missing = (service ? 0 : 1) + (mic ? 0 : 1) + (keyOk ? 0 : 1);
+        if (missing == 0) {
+            readiness.setText("✓  준비 완료 · \"클로드\"라고 부르거나 아래 '대화 시작'을 눌러 보세요");
+            readiness.setTextColor(OK);
+            readiness.setBackground(rounded(OK_SOFT, 14, 0, 0));
+        } else {
+            readiness.setText("설정이 " + missing + "개 남았어요 · 아래 ①번 칸을 봐 주세요");
+            readiness.setTextColor(ACCENT_DARK);
+            readiness.setBackground(rounded(ACCENT_SOFT, 14, 0, 0));
+        }
+
         if (Agent.lastSteps > 0)
-            usage.setText("지난 실행: " + Agent.lastSteps + "단계, 입력 " + Agent.lastInputTokens
-                    + " 토큰 / 출력 " + Agent.lastOutputTokens + " 토큰");
+            usage.setText("지난 대화: " + Agent.lastSteps + "단계 · 입력 " + Agent.lastInputTokens
+                    + " / 출력 " + Agent.lastOutputTokens + " 토큰");
         String last = RunLog.lastRun().trim();
         if (last.length() > 3000) last = "…" + last.substring(last.length() - 3000);
         logView.setText(last.isEmpty() ? "(아직 실행 기록이 없어요)"
                 : (RunLog.lastRunFailed() ? "❌ 마지막 실행에 문제가 있었어요\n\n" : "") + last);
-        Updater.check(this, false, info -> showUpdate(info, false));
-        if (learnedView != null) {
-            String notes = SessionLearner.notes(this);
-            learnedView.setText(notes.isEmpty() ? "(아직 없어요. 대화를 한 번 끝내면 여기에 쌓여요)" : notes);
-        }
+        String notes = SessionLearner.notes(this);
+        learnedView.setText(notes.isEmpty() ? "아직 없어요. 대화를 한 번 끝내면 여기에 쌓여요." : notes);
+        learnedView.setTextColor(notes.isEmpty() ? SUB : INK);
     }
 
     @Override
     public void onRequestPermissionsResult(int code, String[] perms, int[] results) {
         super.onRequestPermissionsResult(code, perms, results);
-        onResume();
-    }
-
-    @Override
-    protected void onActivityResult(int req, int res, Intent data) {
-        super.onActivityResult(req, res, data);
-        if (req == REQ_SPEECH && res == RESULT_OK && data != null) {
-            ArrayList<String> r = data.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS);
-            if (r != null && !r.isEmpty()) {
-                commandBox.setText(r.get(0));
-                run(r.get(0));
-            }
-        }
+        refresh();
     }
 
     private void run(String command) {
         command = command.trim();
         if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
-            Toast.makeText(this, "마이크 권한을 먼저 허용해 주세요", Toast.LENGTH_LONG).show();
+            Toast.makeText(this, "마이크 권한을 먼저 허용해 주세요 (①번 칸)", Toast.LENGTH_LONG).show();
             return;
         }
         if (prefs.getString(KEY_API, "").isEmpty()) {
-            Toast.makeText(this, "API 키를 먼저 저장해 주세요", Toast.LENGTH_LONG).show();
+            Toast.makeText(this, "API 키를 먼저 저장해 주세요 (③번 칸)", Toast.LENGTH_LONG).show();
             return;
         }
         AgentService svc = AgentService.instance;
         if (svc == null) {
-            Toast.makeText(this, "접근성 권한을 먼저 켜 주세요", Toast.LENGTH_LONG).show();
+            Toast.makeText(this, "접근성 권한을 먼저 켜 주세요 (①번 칸)", Toast.LENGTH_LONG).show();
             return;
         }
         svc.startSession(command.isEmpty() ? null : command);
