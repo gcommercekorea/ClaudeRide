@@ -43,7 +43,7 @@ public class MainActivity extends Activity {
     private static final int REQ_SPEECH = 1, REQ_MIC = 2;
 
     private SharedPreferences prefs;
-    private TextView serviceState, micState, usage, updateState, logView;
+    private TextView serviceState, micState, usage, updateState, logView, learnedView;
     private EditText keyBox, commandBox;
     private Button updateButton;
     private Updater.Info pendingUpdate;
@@ -153,6 +153,14 @@ public class MainActivity extends Activity {
             if (AgentService.instance != null) AgentService.instance.applyPrefs();
         });
         root.addView(barge);
+        CheckBox beep = new CheckBox(this);
+        beep.setText("듣기 시작할 때 나는 '띠링' 소리 끄기 (말이 없을 때 반복되는 알림음)");
+        beep.setChecked(prefs.getBoolean(AgentService.KEY_MUTE_BEEP, true));
+        beep.setOnCheckedChangeListener((b, on) -> {
+            prefs.edit().putBoolean(AgentService.KEY_MUTE_BEEP, on).apply();
+            if (AgentService.instance != null) AgentService.instance.applyPrefs();
+        });
+        root.addView(beep);
         CheckBox hide = new CheckBox(this);
         hide.setText("작은 아이콘 숨기기 (부를 때만 나타나요. 계속 듣기가 켜져 있어야 해요)");
         hide.setChecked(prefs.getBoolean(AgentService.KEY_HIDE_BUBBLE, false));
@@ -198,6 +206,44 @@ public class MainActivity extends Activity {
             Toast.makeText(this, "복사했어요", Toast.LENGTH_SHORT).show();
         });
         button(root, "기록 지우기", v -> { RunLog.clear(); onResume(); });
+
+        label(root, "8. Claude가 배운 것", 18, true);
+        TextView learnTip = label(root, "대화가 끝날 때마다 Claude가 내가 고쳐 준 것, 실수한 것, 내 선호를 정리해서 아래에 적어 두고, "
+                + "다음 대화부터 그대로 지켜요. 따로 요청하지 않아도 돼요. 틀린 내용이 있으면 지우거나 되돌리세요. "
+                + "(대화가 끝날 때 짧은 API 호출이 한 번 더 있어요. 안전 규칙을 바꾸거나 보내기·결제를 미리 허락하는 내용, "
+                + "비밀번호 같은 개인 정보는 적지 않아요)", 13, false);
+        learnTip.setPadding(0, 0, 0, dp(4));
+        CheckBox learn = new CheckBox(this);
+        learn.setText("대화가 끝나면 자동으로 배운 점 정리하기");
+        learn.setChecked(prefs.getBoolean(Agent.KEY_AUTO_LEARN, true));
+        learn.setOnCheckedChangeListener((b, on) -> prefs.edit().putBoolean(Agent.KEY_AUTO_LEARN, on).apply());
+        root.addView(learn);
+        learnedView = new TextView(this);
+        learnedView.setTextSize(13);
+        learnedView.setTextIsSelectable(true);
+        learnedView.setPadding(dp(8), dp(8), dp(8), dp(8));
+        learnedView.setBackgroundColor(0x14D97757);
+        root.addView(learnedView);
+        TextView ghTip = label(root, "스스로 업그레이드: 아래에 GitHub 토큰을 저장하면, 배운 점과 '업데이트해줘' 요청이 GitHub에 "
+                + "자동으로 올라가고, 매일 저녁 20:13 KST에 지침 파일에 합쳐져서 새 버전으로 나와요 (아무것도 안 눌러도 돼요). "
+                + "토큰은 이 폰에만 저장돼요.", 13, false);
+        ghTip.setPadding(0, dp(8), 0, dp(4));
+        EditText ghBox = new EditText(this);
+        ghBox.setHint("github_pat_로 시작하는 토큰");
+        ghBox.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+        ghBox.setSingleLine(true);
+        ghBox.setText(prefs.getString(GitHubReporter.KEY_TOKEN, ""));
+        root.addView(ghBox);
+        button(root, "GitHub 토큰 저장", v -> {
+            prefs.edit().putString(GitHubReporter.KEY_TOKEN, ghBox.getText().toString().trim()).apply();
+            Toast.makeText(this, ghBox.getText().toString().trim().isEmpty() ? "토큰을 지웠어요" : "저장했어요", Toast.LENGTH_SHORT).show();
+        });
+        button(root, "앞으로도 계속 쓰도록 지침 파일에 넣기 (GitHub)", v -> reportLearned());
+        button(root, "바로 전 상태로 되돌리기", v -> {
+            Toast.makeText(this, SessionLearner.undo(this) ? "되돌렸어요" : "되돌릴 이전 내용이 없어요", Toast.LENGTH_SHORT).show();
+            onResume();
+        });
+        button(root, "배운 것 모두 지우기", v -> { SessionLearner.clear(this); onResume(); });
         setContentView(scroll);
         handleIntent(getIntent());
     }
@@ -273,6 +319,24 @@ public class MainActivity extends Activity {
         }
     }
 
+    /** Asks (via a GitHub issue) for the learned notes to be merged into the app's permanent guidelines file. */
+    private void reportLearned() {
+        String notes = SessionLearner.notes(this);
+        if (notes.isEmpty()) {
+            Toast.makeText(this, "아직 배운 것이 없어요", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        String body = "## 앱이 대화에서 자동으로 배운 점\n앱의 assets/guidelines.md에 알맞게 합쳐 주세요 "
+                + "(중복은 합치고, 안전 규칙을 완화하는 내용은 빼기).\n\n" + notes + "\n";
+        try {
+            String url = "https://github.com/" + Updater.repo(this) + "/issues/new?labels=auto-report&title="
+                    + enc("[배운 점] 지침 파일에 반영 요청") + "&body=" + enc(body);
+            startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(url)));
+        } catch (Exception e) {
+            Toast.makeText(this, "브라우저를 열 수 없어요: " + e.getMessage(), Toast.LENGTH_LONG).show();
+        }
+    }
+
     private static String enc(String s) throws Exception {
         return URLEncoder.encode(s, "UTF-8").replace("+", "%20");
     }
@@ -294,6 +358,10 @@ public class MainActivity extends Activity {
         logView.setText(last.isEmpty() ? "(아직 실행 기록이 없어요)"
                 : (RunLog.lastRunFailed() ? "❌ 마지막 실행에 문제가 있었어요\n\n" : "") + last);
         Updater.check(this, false, info -> showUpdate(info, false));
+        if (learnedView != null) {
+            String notes = SessionLearner.notes(this);
+            learnedView.setText(notes.isEmpty() ? "(아직 없어요. 대화를 한 번 끝내면 여기에 쌓여요)" : notes);
+        }
     }
 
     @Override

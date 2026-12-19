@@ -161,6 +161,7 @@ public class AgentService extends AccessibilityService {
     static final String KEY_WAKE = "wake_word";          // outside a session, act only when called by name
     static final String KEY_BARGE_IN = "barge_in";       // talk over Claude to interrupt it
     static final String KEY_HIDE_BUBBLE = "hide_bubble";
+    static final String KEY_MUTE_BEEP = "mute_beep";        // silence the recognizer's "ding" on (re)start
     private static final long IDLE_END_MS = 3 * 60_000;  // a quiet session closes itself
 
     /** Ways speech recognition may write "클로드". */
@@ -171,6 +172,7 @@ public class AgentService extends AccessibilityService {
 
     private VoiceInput voice;
     private volatile boolean sessionActive;
+    private volatile long userSpeakingUntil; // the user is in the middle of saying something
     private long lastActivity;
     private final java.util.Map<String, String> utterances = new java.util.concurrent.ConcurrentHashMap<>();
 
@@ -271,6 +273,54 @@ public class AgentService extends AccessibilityService {
         if (overlay != null && (tts == null || !tts.isSpeaking())) overlay.setBarMode(AssistantOverlay.BAR_THINKING);
     }
 
+    /** True while the user is in the middle of saying something (Claude should listen, not act). */
+    boolean userSpeaking() {
+        return android.os.SystemClock.uptimeMillis() < userSpeakingUntil;
+    }
+
+    /** Blocks the agent thread until the user finishes the sentence (at most maxMs). Returns true if it waited. */
+    boolean waitWhileUserSpeaking(long maxMs) throws InterruptedException {
+        if (!userSpeaking()) return false;
+        long end = android.os.SystemClock.uptimeMillis() + maxMs;
+        status("끝까지 듣는 중…");
+        while (userSpeaking() && android.os.SystemClock.uptimeMillis() < end) Thread.sleep(60);
+        Thread.sleep(150); // let the finished words reach the agent's inbox
+        return true;
+    }
+
+    /** Opens a GitHub issue page with an improvement request for the next app update (user taps Submit). */
+    public String openImprovementRequest(String request) {
+        String log = RunLog.lastRun();
+        if (log.length() > 3000) log = "…" + log.substring(log.length() - 3000);
+        String title = "[개선 요청] " + (request.length() > 60 ? request.substring(0, 60) + "…" : request);
+        String body = "## 개선 요청 (Claude Ride 대화 중에 남김)\n" + request
+                + "\n\n## 최근 실행 기록\n```\n" + log + "\n```\n";
+        if (GitHubReporter.enabled(this)) {
+            // Token saved: file it directly, nothing for the user to tap.
+            try {
+                String url = GitHubReporter.post(this, title, body);
+                RunLog.add("📝 개선 요청 저장: " + url);
+                return "개선 요청을 GitHub에 저장했어요. 매일 저녁 20:13 KST에 반영돼서 업데이트로 나와요. (사용자에게 그렇게 말해 주세요)";
+            } catch (Exception e) {
+                RunLog.add("📝 개선 요청 직접 저장 실패 → 브라우저로: " + e.getMessage());
+            }
+        }
+        try {
+            String url = "https://github.com/" + Updater.repo(this) + "/issues/new?labels=auto-report&title="
+                    + enc(title) + "&body=" + enc(body);
+            RunLog.add("📝 개선 요청: " + request);
+            openUrl(url);
+            return "GitHub에 개선 요청 작성 화면을 열었어요. 제목과 내용을 확인한 뒤 'Create'(또는 'Submit new issue') 버튼을 누르면 "
+                    + "저장되고, 매일 저녁 예약 작업이 반영해서 업데이트로 보내요. 로그인 화면이 나오면 사용자에게 로그인을 부탁하세요.";
+        } catch (Exception e) {
+            return "개선 요청 화면을 열지 못했어요: " + e.getMessage();
+        }
+    }
+
+    private static String enc(String s) throws Exception {
+        return java.net.URLEncoder.encode(s, "UTF-8").replace("+", "%20");
+    }
+
     /** Claude says something: spoken aloud and shown under the bar. */
     public void say(String text) {
         if (text == null || text.trim().isEmpty()) return;
@@ -326,6 +376,7 @@ public class AgentService extends AccessibilityService {
             SharedPreferences p = prefs();
             if (overlay != null) overlay.setBubbleHidden(p.getBoolean(KEY_HIDE_BUBBLE, false));
             voice.setBargeIn(p.getBoolean(KEY_BARGE_IN, true));
+            voice.setMuteBeep(p.getBoolean(KEY_MUTE_BEEP, true));
             boolean listen = p.getBoolean(KEY_LISTEN, true);
             if (listen || sessionActive) {
                 if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) voice.start();
@@ -393,6 +444,7 @@ public class AgentService extends AccessibilityService {
         @Override public void onPartial(String text) {
             if (sessionActive) {
                 lastActivity = android.os.SystemClock.uptimeMillis();
+                userSpeakingUntil = lastActivity + 2500;
                 if (overlay.orbVisible()) overlay.showOrb(text, 6000);
                 else overlay.setBarCaption(text, true, 4000);
             } else if (!wakeWordOn() || afterWakeWord(text) != null) {
@@ -401,7 +453,10 @@ public class AgentService extends AccessibilityService {
             }
         }
 
-        @Override public void onUtterance(String text) { heard(text); }
+        @Override public void onUtterance(String text) {
+            userSpeakingUntil = 0;
+            heard(text);
+        }
 
         @Override public void onLevel(float rmsDb) {
             if (overlay == null) return;
@@ -911,16 +966,25 @@ public class AgentService extends AccessibilityService {
         Intent q = new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER);
         List<ResolveInfo> apps = pm.queryIntentActivities(q, 0);
         String want = norm(name);
+        // Names people say that differ from the app label.
+        for (String[] alias : APP_ALIASES) if (want.contains(alias[0])) { want = alias[1]; break; }
         ResolveInfo best = null;
         int bestScore = 0;
+        boolean partial = false;
         for (ResolveInfo ri : apps) {
             String label = norm(String.valueOf(ri.loadLabel(pm)));
             String pkg = ri.activityInfo.packageName.toLowerCase(Locale.ROOT);
             int score = 0;
-            if (label.equals(want)) score = 3;
-            else if (label.contains(want) || (!label.isEmpty() && want.contains(label))) score = 2;
-            else if (pkg.contains(want)) score = 1;
-            if (score > bestScore) { bestScore = score; best = ri; }
+            boolean weak = false;
+            if (label.equals(want)) score = 1000;
+            // The label contains everything that was asked for ("스마트스토어" → "네이버 스마트스토어센터").
+            else if (label.contains(want)) score = 600 + 300 * want.length() / Math.max(1, label.length());
+            // Only part of the request matches the label ("스마트스토어" vs "스토어"): weak, can be the wrong app.
+            else if (label.length() >= 2 && want.contains(label)) {
+                score = 200 * label.length() / Math.max(1, want.length());
+                weak = true;
+            } else if (pkg.contains(want)) score = 100;
+            if (score > bestScore) { bestScore = score; best = ri; partial = weak; }
         }
         if (best == null) {
             StringBuilder sb = new StringBuilder("'" + name + "' 앱을 못 찾았어요. 설치된 앱 일부: ");
@@ -935,8 +999,20 @@ public class AgentService extends AccessibilityService {
         if (launch == null) return "실행할 수 없는 앱이에요";
         launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
         startActivity(launch);
-        return "'" + best.loadLabel(pm) + "' 실행함";
+        String label = String.valueOf(best.loadLabel(pm));
+        if (partial)
+            return "'" + label + "' 실행함 (주의: 요청한 '" + name + "'과 이름이 일부만 같아요. 맞는 앱이 아니면 뒤로 가서 "
+                    + "홈 화면의 폴더 안에서 정확한 이름의 앱을 찾으세요)";
+        return "'" + label + "' 실행함";
     }
+
+    /** {what the user may say, the app label to look for} (both already normalized: no spaces, lower case). */
+    private static final String[][] APP_ALIASES = {
+            {"스마트스토어센터", "스마트스토어센터"},
+            {"스마트스토어", "스마트스토어센터"},
+            {"카톡", "카카오톡"},
+            {"유튜브", "youtube"},
+    };
 
     private static String norm(String s) {
         return s == null ? "" : s.toLowerCase(Locale.ROOT).replaceAll("\\s+", "");

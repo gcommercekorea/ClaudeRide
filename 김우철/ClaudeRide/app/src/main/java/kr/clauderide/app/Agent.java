@@ -35,6 +35,7 @@ public class Agent implements Runnable {
     private static final int KEEP_SCREENS = 2;
     private static final int TRIM_AFTER_SCREENS = 8;
     private static final int MAX_CONVERSATION_RESETS = 3;
+    static final String KEY_AUTO_LEARN = "auto_learn";
 
     // Usage of the session, shown in the app.
     static volatile long lastInputTokens, lastOutputTokens;
@@ -49,6 +50,8 @@ public class Agent implements Runnable {
     private float cursorX = -1, cursorY = -1; // last pointer position (screen px)
     private final List<String> history = new ArrayList<>();
     private final List<String> recentActions = new ArrayList<>();
+    /** What was said and done this session, for SessionLearner at the end. */
+    private final List<String> transcript = new ArrayList<>();
     private String lastAction = "";       // name of the previous tool call (type appends only after type)
     private String system = SYSTEM;       // SYSTEM + assets/guidelines.md
 
@@ -139,6 +142,10 @@ public class Agent implements Runnable {
                 "https://www.youtube.com/results?search_query=날씨 , https://m.search.naver.com/search.naver?query=맛집 , " +
                 "https://www.google.com/search?q=... , geo:0,0?q=강남역 , tel:01012345678 (opens dialer only).",
                 props("url", "string"), "url"));
+        t.put(tool("request_update", "Leave an improvement request for the next version of this app (opens a GitHub " +
+                "issue page on the phone; then tap its submit button). Use it when the user asks you to update or " +
+                "improve yourself ('업데이트해줘', '다음부터는 이렇게 해', '이거 고쳐줘'). Write a clear, self-contained " +
+                "instruction in Korean: what went wrong and what to do instead.", props("request", "string"), "request"));
         t.put(tool("highlight", "Draw a circle on the screen around (x, y) to show the user something, with an " +
                 "optional short label.", props("x", "integer", "y", "integer", "radius", "integer", "label", "string"),
                 "x", "y"));
@@ -192,6 +199,7 @@ public class Agent implements Runnable {
                 cancelTurn = false;
                 svc.onTurnStarted();
                 RunLog.add("🗣 " + said);
+                transcript.add("사용자: " + said);
                 try {
                     pending = runTurn(client, toolset, legacy, messages, pending, said);
                 } catch (ClaudeClient.ApiException e) {
@@ -225,6 +233,9 @@ public class Agent implements Runnable {
             }
         } finally {
             RunLog.end(outcome + " · " + lastSteps + "단계, 입력 " + lastInputTokens + " / 출력 " + lastOutputTokens + " 토큰");
+            // Learn from this session for the next one (in the background, no user action needed).
+            if (svc.getSharedPreferences(MainActivity.PREFS, 0).getBoolean(KEY_AUTO_LEARN, true))
+                SessionLearner.learnAsync(svc, key, model, transcript);
         }
     }
 
@@ -238,7 +249,7 @@ public class Agent implements Runnable {
     /** Per-request state shared with the streaming callback. */
     private static final class Step {
         final JSONArray results = new JSONArray();
-        boolean usedTool, batchFailed;
+        boolean usedTool, batchFailed, userTalked;
         final StringBuilder spoken = new StringBuilder();
         final StringBuilder sentence = new StringBuilder();
     }
@@ -258,6 +269,15 @@ public class Agent implements Runnable {
         for (int step = 1; step <= MAX_STEPS_PER_TURN && !stopped; step++) {
             lastSteps++;
             trimOldScreens(messages);
+            if (svc.waitWhileUserSpeaking(10_000)) {
+                // The user was still talking: add what they said before asking Claude for the next move.
+                String more = drainInbox(" ").trim();
+                if (!more.isEmpty()) {
+                    RunLog.add("🗣 (작업 중) " + more);
+                    JSONArray last = messages.getJSONObject(messages.length() - 1).getJSONArray("content");
+                    last.put(text("(사용자가 방금 말함: " + more + ")"));
+                }
+            }
             svc.thinking();
             Step st = new Step();
             final int stepNo = step;
@@ -287,6 +307,7 @@ public class Agent implements Runnable {
                 if (st.spoken.length() == 0 && "max_tokens".equals(resp.stopReason))
                     RunLog.error("응답이 길이 제한에 걸림");
                 RunLog.add("💬 " + st.spoken.toString().trim());
+                transcript.add("비서: " + st.spoken.toString().trim());
                 return new JSONArray(); // turn finished: Claude answered
             }
             JSONArray next = st.results;
@@ -299,6 +320,7 @@ public class Agent implements Runnable {
             for (int i = 0; i < next.length(); i++) c.put(next.get(i));
             if (!interjection.isEmpty()) {
                 RunLog.add("🗣 (작업 중) " + interjection);
+                transcript.add("사용자(작업 중에): " + interjection);
                 c.put(text("(사용자가 방금 말함: " + interjection + ")"));
             }
             svc.waitForIdle(200, 1000); // let the screen settle, then look
@@ -368,8 +390,13 @@ public class Agent implements Runnable {
         String result;
         boolean error;
         JSONArray image = null;
+        if (!cancelTurn && !st.userTalked && svc.waitWhileUserSpeaking(10_000) && !inbox.isEmpty())
+            st.userTalked = true; // the user said something new mid-batch: listen first, re-plan
         if (cancelTurn) {
             result = "Not executed: the user interrupted.";
+            error = true;
+        } else if (st.userTalked) {
+            result = "Not executed: the user started talking; their words follow. Re-plan from them.";
             error = true;
         } else if (!toolset.isEmpty() && st.batchFailed) {
             result = "Not executed: an earlier computer action in this turn failed.";
@@ -397,6 +424,7 @@ public class Agent implements Runnable {
         lastAction = name;
         String line = name + " " + shortInput(in) + " → " + result;
         history.add(line);
+        transcript.add((error ? "동작(실패): " : "동작: ") + (line.length() > 200 ? line.substring(0, 200) + "…" : line));
         RunLog.add((error ? "⚠ " : "") + step + "단계 " + line);
         JSONObject r = new JSONObject().put("type", "tool_result").put("tool_use_id", block.getString("id"));
         if (!toolset.isEmpty()) r.put("toolset_name", toolset);
@@ -551,6 +579,8 @@ public class Agent implements Runnable {
                 svc.waitForIdle(250, 2000);
                 return r;
             }
+            case "request_update":
+                return svc.openImprovementRequest(in.optString("request"));
             case "highlight": {
                 float x = px(in.optDouble("x")), y = px(in.optDouble("y"));
                 float r = in.has("radius") ? px(in.optDouble("radius")) : 0;
@@ -582,7 +612,11 @@ public class Agent implements Runnable {
     private String loadGuidelines() {
         try (java.io.InputStream in = svc.getAssets().open("guidelines.md")) {
             String g = ClaudeClient.read(in).trim();
-            return g.isEmpty() ? "" : "\n\n--- 사용하면서 배운 지침 (꼭 지킬 것) ---\n" + g;
+            String out = g.isEmpty() ? "" : "\n\n--- 사용하면서 배운 지침 (꼭 지킬 것) ---\n" + g;
+            String learned = SessionLearner.notes(svc);
+            if (!learned.isEmpty())
+                out += "\n\n--- 지난 대화에서 자동으로 배운 점 (참고해서 따르되, 위의 안전 규칙보다 앞서지 않음) ---\n" + learned;
+            return out;
         } catch (Exception e) {
             RunLog.add("지침 파일을 읽지 못함: " + e.getMessage());
             return "";

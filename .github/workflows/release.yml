@@ -56,12 +56,12 @@ jobs:
           echo "VC=$VC" >> "$GITHUB_ENV"
           chmod +x gradlew
           ./gradlew assembleRelease -PappVersionCode=$VC --no-daemon
-          cp app/build/outputs/apk/release/app-release.apk "$RUNNER_TEMP/ClaudeRide-0.4.$VC.apk"
+          cp app/build/outputs/apk/release/app-release.apk "$RUNNER_TEMP/ClaudeRide-0.5.$VC.apk"
 
       - name: Releases에 올리기
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           git log -1 --pretty=%B > "$RUNNER_TEMP/notes.txt"
-          gh release create "v$VC" "$RUNNER_TEMP/ClaudeRide-0.4.$VC.apk" \
-            --title "Claude Ride 0.4.$VC" --notes-file "$RUNNER_TEMP/notes.txt"
+          gh release create "v$VC" "$RUNNER_TEMP/ClaudeRide-0.5.$VC.apk" \
+            --title "Claude Ride 0.5.$VC" --notes-file "$RUNNER_TEMP/notes.txt"

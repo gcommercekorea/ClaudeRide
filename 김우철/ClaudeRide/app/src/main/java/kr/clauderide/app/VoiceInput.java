@@ -2,6 +2,7 @@ package kr.clauderide.app;
 
 import android.content.Context;
 import android.content.Intent;
+import android.media.AudioManager;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
@@ -45,8 +46,8 @@ final class VoiceInput {
     /** Phrase endings that mean "I'm not done yet". */
     private static final Pattern UNFINISHED = Pattern.compile(
             "(고|서|면|는데|은데|인데|니까|지만|거나|하고|랑|이랑|와|과|를|을|에|에서|로|으로|의|도|그리고|그래서|그러면|근데|그다음|다음에|음|어|저기|그)[\\s,.]*$");
-    private static final long WAIT_FINISHED_MS = 650;
-    private static final long WAIT_UNFINISHED_MS = 2000;
+    private static final long WAIT_FINISHED_MS = 900;
+    private static final long WAIT_UNFINISHED_MS = 2500;
 
     private final Context ctx;
     private final Handler main;
@@ -68,6 +69,12 @@ final class VoiceInput {
     private long speakingUntil;        // echo can arrive a little after the speech ends
     private final Runnable restart = this::listenNow;
 
+    // Silencing the recognizer's start "ding": mute system/notification sounds (and media, only when nothing is
+    // playing) for the moment the recognizer starts, then restore them.
+    private boolean muteBeep = true;
+    private final java.util.Set<Integer> mutedStreams = new java.util.HashSet<>();
+    private final Runnable unmute = this::unmuteNow;
+
     VoiceInput(Context ctx, Handler main, Listener listener) {
         this.ctx = ctx;
         this.main = main;
@@ -77,6 +84,41 @@ final class VoiceInput {
     boolean running() { return running; }
 
     void setBargeIn(boolean on) { bargeIn = on; }
+
+    void setMuteBeep(boolean on) {
+        muteBeep = on;
+        if (!on) unmuteNow();
+    }
+
+    private void muteForStart() {
+        if (!muteBeep) return;
+        AudioManager am = (AudioManager) ctx.getSystemService(Context.AUDIO_SERVICE);
+        if (am == null) return;
+        java.util.List<Integer> streams = new java.util.ArrayList<>(java.util.Arrays.asList(
+                AudioManager.STREAM_SYSTEM, AudioManager.STREAM_NOTIFICATION));
+        // Media too, but never while music/video or our own voice is playing.
+        if (!am.isMusicActive() && !appSpeaking()) streams.add(AudioManager.STREAM_MUSIC);
+        for (int st : streams) {
+            if (mutedStreams.contains(st)) continue;
+            try {
+                if (am.isStreamMute(st)) continue; // already muted by the user: leave it alone
+                am.adjustStreamVolume(st, AudioManager.ADJUST_MUTE, 0);
+                mutedStreams.add(st);
+            } catch (Exception ignored) { } // some phones refuse (Do Not Disturb rules)
+        }
+        main.removeCallbacks(unmute);
+        main.postDelayed(unmute, 1500); // safety net if the recognizer never reports ready
+    }
+
+    private void unmuteNow() {
+        main.removeCallbacks(unmute);
+        if (mutedStreams.isEmpty()) return;
+        AudioManager am = (AudioManager) ctx.getSystemService(Context.AUDIO_SERVICE);
+        for (int st : mutedStreams) {
+            try { if (am != null) am.adjustStreamVolume(st, AudioManager.ADJUST_UNMUTE, 0); } catch (Exception ignored) { }
+        }
+        mutedStreams.clear();
+    }
 
     void start() {
         if (running) return;
@@ -91,6 +133,7 @@ final class VoiceInput {
 
     void stop() {
         running = false;
+        unmuteNow();
         main.removeCallbacks(restart);
         main.removeCallbacks(flush);
         pending.setLength(0);
@@ -185,6 +228,7 @@ final class VoiceInput {
             i.putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 10 * 60_000L);
         }
         try {
+            muteForStart();
             recognizer.startListening(i);
             active = true;
             startedAt = SystemClock.uptimeMillis();
@@ -230,7 +274,11 @@ final class VoiceInput {
     }
 
     private final RecognitionListener callbacks = new RecognitionListener() {
-        @Override public void onReadyForSpeech(Bundle b) { errorStreak = 0; }
+        @Override public void onReadyForSpeech(Bundle b) {
+            errorStreak = 0;
+            main.removeCallbacks(unmute);
+            main.postDelayed(unmute, 350); // the start sound has played (silently) by now
+        }
         @Override public void onBeginningOfSpeech() { }
         @Override public void onRmsChanged(float v) { listener.onLevel(v); }
         @Override public void onBufferReceived(byte[] b) { }
@@ -264,6 +312,8 @@ final class VoiceInput {
 
         @Override public void onError(int error) {
             active = false;
+            main.removeCallbacks(unmute);
+            main.postDelayed(unmute, 300);
             if (!running) return;
             long ranFor = SystemClock.uptimeMillis() - startedAt;
             switch (error) {

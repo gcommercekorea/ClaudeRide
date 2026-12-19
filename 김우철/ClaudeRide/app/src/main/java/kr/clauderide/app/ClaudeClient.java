@@ -101,7 +101,8 @@ public class ClaudeClient {
         body.put("system", new JSONArray().put(new JSONObject().put("type", "text").put("text", system)
                 .put("cache_control", new JSONObject().put("type", "ephemeral"))));
         if (useAutoCache) body.put("cache_control", new JSONObject().put("type", "ephemeral"));
-        body.put("tools", useToolset || legacyTools == null ? tools : legacyTools);
+        JSONArray useTools = useToolset || legacyTools == null ? tools : legacyTools;
+        if (useTools != null) body.put("tools", useTools);
         body.put("messages", messages);
         JSONObject thinking = new JSONObject().put("type", "adaptive");
         if (useBlockBinding)
