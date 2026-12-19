@@ -709,6 +709,25 @@ public class AgentService extends AccessibilityService {
     }
 
     /** Window roots of other apps (not this app's panel). */
+    /** Bounds of the smallest scrollable area under (x, y) that is smaller than the screen, or null. */
+    public Rect scrollAreaAt(float x, float y) {
+        List<AccessibilityNodeInfo> found = new ArrayList<>();
+        for (AccessibilityNodeInfo r : otherRoots())
+            collect(r, n -> n.isScrollable() && n.isVisibleToUser(), found, 0);
+        int[] size = screenSize();
+        long screen = (long) size[0] * size[1];
+        Rect best = null;
+        Rect b = new Rect();
+        for (AccessibilityNodeInfo n : found) {
+            n.getBoundsInScreen(b);
+            if (!b.contains((int) x, (int) y) || b.width() < 40 || b.height() < 40) continue;
+            long area = (long) b.width() * b.height();
+            if (area > screen * 0.85) continue; // the page itself: no special handling needed
+            if (best == null || area < (long) best.width() * best.height()) best = new Rect(b);
+        }
+        return best;
+    }
+
     private List<AccessibilityNodeInfo> otherRoots() {
         List<AccessibilityNodeInfo> roots = new ArrayList<>();
         try {

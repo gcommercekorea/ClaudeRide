@@ -49,6 +49,8 @@ public class Agent implements Runnable {
     private float cursorX = -1, cursorY = -1; // last pointer position (screen px)
     private final List<String> history = new ArrayList<>();
     private final List<String> recentActions = new ArrayList<>();
+    private String lastAction = "";       // name of the previous tool call (type appends only after type)
+    private String system = SYSTEM;       // SYSTEM + assets/guidelines.md
 
     Agent(AgentService svc, String firstUtterance) {
         this.svc = svc;
@@ -175,6 +177,7 @@ public class Agent implements Runnable {
                 svc.endSession(null);
                 return;
             }
+            system = SYSTEM + loadGuidelines();
             ClaudeClient client = new ClaudeClient(key, model);
             client.setStatusListener(s -> svc.status(s));
             JSONArray toolset = tools(true), legacy = tools(false);
@@ -248,7 +251,7 @@ public class Agent implements Runnable {
         JSONArray content = new JSONArray();
         for (int i = 0; i < pending.length(); i++) content.put(pending.get(i));
         if (pending.length() > 0) content.put(text("(이전 작업은 사용자가 말을 걸어서 중단됐어요)"));
-        content.put(text("사용자: " + said));
+        content.put(text(nowLine() + "\n사용자: " + said));
         addObservation(content);
         messages.put(new JSONObject().put("role", "user").put("content", content));
 
@@ -258,7 +261,7 @@ public class Agent implements Runnable {
             svc.thinking();
             Step st = new Step();
             final int stepNo = step;
-            ClaudeClient.Result resp = client.stream(SYSTEM, toolset, legacy, messages, new ClaudeClient.BlockListener() {
+            ClaudeClient.Result resp = client.stream(system, toolset, legacy, messages, new ClaudeClient.BlockListener() {
                 @Override public void onBlock(JSONObject block, String err) throws Exception {
                     onBlockDone(st, stepNo, block, err);
                 }
@@ -391,6 +394,7 @@ public class Agent implements Runnable {
             if (!error) result = checkRepeat(name, in, result);
             if (error && !toolset.isEmpty()) st.batchFailed = true;
         }
+        lastAction = name;
         String line = name + " " + shortInput(in) + " → " + result;
         history.add(line);
         RunLog.add((error ? "⚠ " : "") + step + "단계 " + line);
@@ -486,23 +490,37 @@ public class Agent implements Runnable {
                 float[] p = point(in, "coordinate");
                 int[] size = svc.screenSize();
                 float cx = p != null ? p[0] : size[0] / 2f, cy = p != null ? p[1] : size[1] / 2f;
+                // Keep the drag inside the scrollable area under the point (a table inside a web page scrolls
+                // on its own; a long swipe that leaves it would scroll the whole page instead).
+                Rect area = p != null ? svc.scrollAreaAt(p[0], p[1]) : null;
+                float left = 0, top = 0, right = size[0], bottom = size[1];
+                String where = "";
+                if (area != null) {
+                    left = area.left; top = area.top; right = area.right; bottom = area.bottom;
+                    cx = area.exactCenterX();
+                    cy = area.exactCenterY();
+                    where = " (안쪽 스크롤 영역에서)";
+                }
+                float aw = right - left, ah = bottom - top;
                 int amount = Math.max(1, Math.min(10, in.optInt("scroll_amount", 3)));
                 float dist = Math.min(0.7f, 0.12f * amount);
                 String dir = in.optString("scroll_direction", "down");
                 float dx = 0, dy = 0;
                 switch (dir) {
-                    case "down": dy = -dist * size[1]; break;   // content moves up: finger swipes up
-                    case "up": dy = dist * size[1]; break;
-                    case "right": dx = -dist * size[0]; break;
-                    case "left": dx = dist * size[0]; break;
+                    case "down": dy = -dist * ah; break;   // content moves up: finger swipes up
+                    case "up": dy = dist * ah; break;
+                    case "right": dx = -dist * aw; break;
+                    case "left": dx = dist * aw; break;
                     default: return "오류: scroll_direction은 up/down/left/right";
                 }
-                float sx = clamp(cx - dx / 2, size[0]), sy = clamp(cy - dy / 2, size[1]);
-                float ex = clamp(cx + dx / 2, size[0]), ey = clamp(cy + dy / 2, size[1]);
-                return svc.swipe(sx, sy, ex, ey, 350) ? changeCheck(before, "ok") : "스크롤 실패";
+                float sx = within(cx - dx / 2, left, right), sy = within(cy - dy / 2, top, bottom);
+                float ex = within(cx + dx / 2, left, right), ey = within(cy + dy / 2, top, bottom);
+                return svc.swipe(sx, sy, ex, ey, 350) ? changeCheck(before, "ok" + where) : "스크롤 실패";
             }
             case "type":
-                return svc.typeText(in.optString("text"), true);
+                // Continue the text only right after typing into it; otherwise clear the field first
+                // (suggested phrases or old drafts must not mix into what Claude types).
+                return svc.typeText(in.optString("text"), "type".equals(lastAction));
             case "type_text":
                 return svc.typeText(in.optString("text"), false);
             case "key":
@@ -544,7 +562,32 @@ public class Agent implements Runnable {
         }
     }
 
-    private static float clamp(float v, int max) { return Math.max(1, Math.min(max - 2, v)); }
+    /** Keeps a drag point inside [lo, hi] with a 10% margin, so the finger stays in the scroll area. */
+    private static float within(float v, float lo, float hi) {
+        float m = Math.max(2, (hi - lo) * 0.1f);
+        return Math.max(lo + m, Math.min(hi - m, v));
+    }
+
+    /** "현재 시각: 2026-12-19 (토) 22:10 KST / 13:10 UTC" — Claude should say times in KST and mark UTC values. */
+    private static String nowLine() {
+        java.util.Date now = new java.util.Date();
+        java.text.SimpleDateFormat kst = new java.text.SimpleDateFormat("yyyy-MM-dd (E) HH:mm", java.util.Locale.KOREAN);
+        kst.setTimeZone(java.util.TimeZone.getTimeZone("Asia/Seoul"));
+        java.text.SimpleDateFormat utc = new java.text.SimpleDateFormat("yyyy-MM-dd HH:mm", java.util.Locale.ROOT);
+        utc.setTimeZone(java.util.TimeZone.getTimeZone("UTC"));
+        return "현재 시각: " + kst.format(now) + " KST / " + utc.format(now) + " UTC";
+    }
+
+    /** The lessons file (app/src/main/assets/guidelines.md), appended to the system prompt. */
+    private String loadGuidelines() {
+        try (java.io.InputStream in = svc.getAssets().open("guidelines.md")) {
+            String g = ClaudeClient.read(in).trim();
+            return g.isEmpty() ? "" : "\n\n--- 사용하면서 배운 지침 (꼭 지킬 것) ---\n" + g;
+        } catch (Exception e) {
+            RunLog.add("지침 파일을 읽지 못함: " + e.getMessage());
+            return "";
+        }
+    }
 
     /** Self-check after a touch: if nothing on screen reacted, say so (the tap probably missed). */
     private String changeCheck(long before, String ok) throws InterruptedException {

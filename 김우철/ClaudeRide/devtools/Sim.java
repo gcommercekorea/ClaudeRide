@@ -161,6 +161,9 @@ public class Sim {
         int trimAfter = args.length > 2 ? Integer.parseInt(args[2]) : 8;
         Field f = Agent.class.getDeclaredField("SYSTEM"); f.setAccessible(true);
         String system = (String) f.get(null);
+        java.io.File g = new java.io.File("app/src/main/assets/guidelines.md");
+        if (g.exists()) system += "\n\n--- 사용하면서 배운 지침 (꼭 지킬 것) ---\n"
+                + new String(java.nio.file.Files.readAllBytes(g.toPath()), java.nio.charset.StandardCharsets.UTF_8).trim();
         Method tm = Agent.class.getDeclaredMethod("tools", boolean.class); tm.setAccessible(true);
         boolean toolset = !"legacy".equals(System.getenv("CR_TOOLS"));
         JSONArray tools = (JSONArray) tm.invoke(null, toolset);
