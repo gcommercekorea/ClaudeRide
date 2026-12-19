@@ -72,7 +72,6 @@ final class VoiceInput {
     // Silencing the recognizer's start "ding": mute system/notification sounds (and media, only when nothing is
     // playing) for the moment the recognizer starts, then restore them.
     private boolean muteBeep = true;
-    private final java.util.Set<Integer> mutedStreams = new java.util.HashSet<>();
     private final Runnable unmute = this::unmuteNow;
 
     VoiceInput(Context ctx, Handler main, Listener listener) {
@@ -94,30 +93,22 @@ final class VoiceInput {
         if (!muteBeep) return;
         AudioManager am = (AudioManager) ctx.getSystemService(Context.AUDIO_SERVICE);
         if (am == null) return;
-        java.util.List<Integer> streams = new java.util.ArrayList<>(java.util.Arrays.asList(
-                AudioManager.STREAM_SYSTEM, AudioManager.STREAM_NOTIFICATION));
+        SoundMuter.mute(ctx, AudioManager.STREAM_SYSTEM, "beep");
+        SoundMuter.mute(ctx, AudioManager.STREAM_NOTIFICATION, "beep");
         // Media too, but never while music/video or our own voice is playing.
-        if (!am.isMusicActive() && !appSpeaking()) streams.add(AudioManager.STREAM_MUSIC);
-        for (int st : streams) {
-            if (mutedStreams.contains(st)) continue;
-            try {
-                if (am.isStreamMute(st)) continue; // already muted by the user: leave it alone
-                am.adjustStreamVolume(st, AudioManager.ADJUST_MUTE, 0);
-                mutedStreams.add(st);
-            } catch (Exception ignored) { } // some phones refuse (Do Not Disturb rules)
-        }
+        if (!am.isMusicActive() && !appSpeaking()) SoundMuter.mute(ctx, AudioManager.STREAM_MUSIC, "beep");
+        beepMuted = true;
         main.removeCallbacks(unmute);
         main.postDelayed(unmute, 1500); // safety net if the recognizer never reports ready
     }
 
+    private boolean beepMuted;
+
     private void unmuteNow() {
         main.removeCallbacks(unmute);
-        if (mutedStreams.isEmpty()) return;
-        AudioManager am = (AudioManager) ctx.getSystemService(Context.AUDIO_SERVICE);
-        for (int st : mutedStreams) {
-            try { if (am != null) am.adjustStreamVolume(st, AudioManager.ADJUST_UNMUTE, 0); } catch (Exception ignored) { }
-        }
-        mutedStreams.clear();
+        if (!beepMuted) return;
+        beepMuted = false;
+        SoundMuter.release(ctx, "beep");
     }
 
     void start() {

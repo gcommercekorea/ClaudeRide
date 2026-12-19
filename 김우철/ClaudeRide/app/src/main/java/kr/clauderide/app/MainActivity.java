@@ -383,6 +383,11 @@ public class MainActivity extends Activity {
                     prefs.edit().putBoolean(AgentService.KEY_MUTE_BEEP, on).apply();
                     applyServicePrefs();
                 });
+        toggle(options, "작업 중 '틱틱' 효과음 끄기", "Claude가 화면을 누를 때 나는 터치음 등 시스템 효과음을 대화 동안 꺼요 (끝나면 원래대로)",
+                prefs.getBoolean(AgentService.KEY_MUTE_TICKS, true), (b, on) -> {
+                    prefs.edit().putBoolean(AgentService.KEY_MUTE_TICKS, on).apply();
+                    applyServicePrefs();
+                });
         toggle(options, "작은 아이콘 숨기기", "부를 때만 나타나요 (위의 '클로드라고 부르면'이 켜져 있어야 해요)",
                 prefs.getBoolean(AgentService.KEY_HIDE_BUBBLE, false), (b, on) -> {
                     prefs.edit().putBoolean(AgentService.KEY_HIDE_BUBBLE, on).apply();

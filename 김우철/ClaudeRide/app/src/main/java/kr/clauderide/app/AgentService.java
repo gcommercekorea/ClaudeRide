@@ -81,6 +81,7 @@ public class AgentService extends AccessibilityService {
         });
         voice = new VoiceInput(this, main, voiceListener);
         RunLog.init(this);
+        SoundMuter.restoreAfterRestart(this); // in case the app stopped while sounds were muted
         wm = (WindowManager) getSystemService(WINDOW_SERVICE);
         overlay = new AssistantOverlay(this, wm, main, overlayActions);
         overlay.attach(getSharedPreferences(MainActivity.PREFS, 0).getBoolean(KEY_HIDE_BUBBLE, false));
@@ -149,6 +150,8 @@ public class AgentService extends AccessibilityService {
         if (a != null) a.stop();
         if (main != null) main.removeCallbacks(idleCheck);
         if (voice != null) voice.destroy();
+        SoundMuter.release(this, "session");
+        SoundMuter.release(this, "beep");
         if (tts != null) tts.shutdown();
         if (cursor != null) cursor.detach();
         if (overlay != null) overlay.detach();
@@ -162,6 +165,7 @@ public class AgentService extends AccessibilityService {
     static final String KEY_BARGE_IN = "barge_in";       // talk over Claude to interrupt it
     static final String KEY_HIDE_BUBBLE = "hide_bubble";
     static final String KEY_MUTE_BEEP = "mute_beep";        // silence the recognizer's "ding" on (re)start
+    static final String KEY_MUTE_TICKS = "mute_ticks";      // silence touch "tick" sounds while a session is open
     private static final long IDLE_END_MS = 3 * 60_000;  // a quiet session closes itself
 
     /** Ways speech recognition may write "클로드". */
@@ -191,6 +195,10 @@ public class AgentService extends AccessibilityService {
             if (!sessionActive) {
                 sessionActive = true;
                 RunLog.init(this);
+                // Claude's taps would make the phone's touch sound ("틱틱") every time: silence system sounds
+                // for the whole conversation, restored when it ends.
+                if (prefs().getBoolean(KEY_MUTE_TICKS, true))
+                    SoundMuter.mute(this, android.media.AudioManager.STREAM_SYSTEM, "session");
                 overlay.showSessionBar();
                 overlay.setBarMode(AssistantOverlay.BAR_LISTENING);
                 overlay.setWorking(true);
@@ -222,6 +230,7 @@ public class AgentService extends AccessibilityService {
             agent = null;
             if (a != null) a.stop();
             if (tts != null) tts.stop();
+            SoundMuter.release(this, "session");
             overlay.hideOrb();
             overlay.hideSessionBar();
             overlay.setWorking(false);
@@ -377,6 +386,10 @@ public class AgentService extends AccessibilityService {
             if (overlay != null) overlay.setBubbleHidden(p.getBoolean(KEY_HIDE_BUBBLE, false));
             voice.setBargeIn(p.getBoolean(KEY_BARGE_IN, true));
             voice.setMuteBeep(p.getBoolean(KEY_MUTE_BEEP, true));
+            if (sessionActive) {
+                if (p.getBoolean(KEY_MUTE_TICKS, true)) SoundMuter.mute(this, android.media.AudioManager.STREAM_SYSTEM, "session");
+                else SoundMuter.release(this, "session");
+            }
             boolean listen = p.getBoolean(KEY_LISTEN, true);
             if (listen || sessionActive) {
                 if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) voice.start();
