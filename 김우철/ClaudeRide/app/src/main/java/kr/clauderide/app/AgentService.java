@@ -6,6 +6,7 @@ import android.accessibilityservice.GestureDescription;
 import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.Intent;
+import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 import android.content.pm.ResolveInfo;
 import android.graphics.Bitmap;
@@ -47,7 +48,7 @@ import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * The "hands and eyes": takes screenshots, reads on-screen elements, performs taps/swipes/typing,
- * shows a small floating panel (mic + stop) and speaks results.
+ * shows a small spark icon and a listening orb (see AssistantOverlay) and speaks results.
  */
 public class AgentService extends AccessibilityService {
 
@@ -55,11 +56,10 @@ public class AgentService extends AccessibilityService {
 
     private Handler main;
     private WindowManager wm;
-    private LinearLayout panel;
-    private TextView status;
+    private AssistantOverlay overlay;
+    private volatile String lastStatus = "";
     private TextToSpeech tts;
     private SpeechRecognizer recognizer;
-    private TextView micButton;
     private CursorOverlay cursor;
     private volatile Agent agent;
 
@@ -81,15 +81,18 @@ public class AgentService extends AccessibilityService {
             }
         });
         RunLog.init(this);
-        showPanel();
+        wm = (WindowManager) getSystemService(WINDOW_SERVICE);
+        overlay = new AssistantOverlay(this, wm, main, overlayActions);
+        overlay.attach(getSharedPreferences(MainActivity.PREFS, 0).getBoolean(KEY_HIDE_BUBBLE, false));
         cursor = new CursorOverlay(this, wm, main);
         Updater.check(this, false, info -> {
             if (info != null && info.newer && agent == null)
                 setStatus("새 버전 " + info.versionName + "이 있어요 · Claude Ride 앱에서 업데이트하세요");
         });
         cursor.attach();
-        if (getSharedPreferences(MainActivity.PREFS, 0).getBoolean(KEY_LISTEN, false))
+        if (getSharedPreferences(MainActivity.PREFS, 0).getBoolean(KEY_LISTEN, true))
             main.postDelayed(() -> setListening(true, null), 1500);
+        else updateMicUi();
     }
 
     private volatile long lastEvent;
@@ -148,9 +151,7 @@ public class AgentService extends AccessibilityService {
         if (recognizer != null) recognizer.destroy();
         if (tts != null) tts.shutdown();
         if (cursor != null) cursor.detach();
-        if (panel != null && wm != null) {
-            try { wm.removeView(panel); } catch (Exception ignored) { }
-        }
+        if (overlay != null) overlay.detach();
         super.onDestroy();
     }
 
@@ -162,6 +163,7 @@ public class AgentService extends AccessibilityService {
         Agent a = new Agent(this, command);
         agent = a;
         if (cursor != null) cursor.label("명령 받음");
+        if (overlay != null) overlay.setWorking(true);
         new Thread(a, "ClaudeAgent").start();
     }
 
@@ -172,95 +174,83 @@ public class AgentService extends AccessibilityService {
             a.stop();
             if (cursor != null) cursor.fadeOutLater();
         }
+        if (overlay != null) overlay.setWorking(false);
     }
 
     void onAgentFinished(Agent a) {
         if (agent == a) agent = null;
         if (agent == null && cursor != null) cursor.fadeOutLater();
+        if (agent == null && overlay != null) overlay.setWorking(false);
     }
 
-    // ---------------------------------------------------------------- floating panel
+    // ---------------------------------------------------------------- on-screen presence
+
+    static final String KEY_HIDE_BUBBLE = "hide_bubble";
 
     private int dp(float v) {
         return (int) TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v, getResources().getDisplayMetrics());
     }
 
-    private TextView button(String label) {
-        TextView b = new TextView(this);
-        b.setText(label);
-        b.setTextColor(Color.WHITE);
-        b.setTextSize(20);
-        b.setGravity(Gravity.CENTER);
-        b.setPadding(dp(12), dp(6), dp(12), dp(6));
-        return b;
-    }
-
-    private void showPanel() {
-        wm = (WindowManager) getSystemService(WINDOW_SERVICE);
-        panel = new LinearLayout(this);
-        panel.setOrientation(LinearLayout.VERTICAL);
-        GradientDrawable bg = new GradientDrawable();
-        bg.setColor(0xCC1F1B16);
-        bg.setCornerRadius(dp(18));
-        panel.setBackground(bg);
-        panel.setPadding(dp(6), dp(4), dp(6), dp(4));
-
-        status = new TextView(this);
-        status.setTextColor(Color.WHITE);
-        status.setTextSize(12);
-        status.setMaxWidth(dp(220));
-        status.setPadding(dp(8), dp(4), dp(8), 0);
-        status.setText("Claude 대기 중");
-        panel.addView(status);
-
-        LinearLayout row = new LinearLayout(this);
-        row.setGravity(Gravity.CENTER);
-        TextView mic = button("🎤");
-        TextView stop = button("■");
-        micButton = mic;
-        row.addView(mic);
-        row.addView(stop);
-        panel.addView(row);
-
-        mic.setOnClickListener(v -> setListening(!listening, "듣기를 껐어요"));
-        stop.setOnClickListener(v -> {
-            stopTask();
-            if (tts != null) tts.stop();
-            setStatus("멈췄어요");
-        });
-
-        WindowManager.LayoutParams lp = new WindowManager.LayoutParams(
-                WindowManager.LayoutParams.WRAP_CONTENT,
-                WindowManager.LayoutParams.WRAP_CONTENT,
-                WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
-                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
-                PixelFormat.TRANSLUCENT);
-        lp.gravity = Gravity.TOP | Gravity.END;
-        lp.x = dp(8);
-        lp.y = dp(140);
-
-        // Drag the panel by its status text.
-        status.setOnTouchListener(new View.OnTouchListener() {
-            float sx, sy; int ox, oy;
-            @Override public boolean onTouch(View v, MotionEvent e) {
-                switch (e.getAction()) {
-                    case MotionEvent.ACTION_DOWN:
-                        sx = e.getRawX(); sy = e.getRawY(); ox = lp.x; oy = lp.y; return true;
-                    case MotionEvent.ACTION_MOVE:
-                        lp.x = ox - (int) (e.getRawX() - sx);
-                        lp.y = oy + (int) (e.getRawY() - sy);
-                        wm.updateViewLayout(panel, lp);
-                        return true;
-                }
-                return false;
+    private final AssistantOverlay.Actions overlayActions = new AssistantOverlay.Actions() {
+        @Override public void onBubbleTap() {
+            if (agent != null) {
+                stopTask();
+                if (tts != null) tts.stop();
+                notice("멈췄어요");
+            } else {
+                callClaude();
             }
-        });
-        wm.addView(panel, lp);
+        }
+
+        @Override public void onBubbleLongPress() {
+            if (listening) setListening(false, "듣기를 껐어요 · 아이콘을 길게 누르면 다시 켜져요");
+            else setListening(true, "듣기를 켰어요 · \"클로드\"라고 불러 주세요");
+        }
+
+        @Override public void onOrbTap() {
+            if (agent != null) {
+                stopTask();
+                if (tts != null) tts.stop();
+                notice("멈췄어요");
+            } else {
+                wakeUntil = 0;
+                overlay.hideOrb();
+            }
+        }
+    };
+
+    /** Called by the icon tap: show the orb and take the next phrase as the command (no wake word needed). */
+    private void callClaude() {
+        if (!listening) {
+            setListening(true, null);
+            if (!listening) return; // no permission etc.; a notice was shown
+        }
+        if (tts != null && tts.isSpeaking()) tts.stop();
+        wakeUntil = android.os.SystemClock.uptimeMillis() + WAKE_WINDOW_MS;
+        overlay.showOrb("듣고 있어요…", WAKE_WINDOW_MS);
     }
 
-    public void setStatus(String text) {
+    /** Applies settings changed in the app (icon hidden or not, listening on/off). */
+    void applyPrefs() {
         if (main == null) return;
-        main.post(() -> { if (status != null) status.setText(text); });
+        main.post(() -> {
+            SharedPreferences p = getSharedPreferences(MainActivity.PREFS, 0);
+            if (overlay != null) overlay.setBubbleHidden(p.getBoolean(KEY_HIDE_BUBBLE, false));
+            boolean want = p.getBoolean(KEY_LISTEN, true);
+            if (want != listening) setListening(want, null);
+        });
+    }
+
+    /** Progress text: shown under the orb only while the orb is visible (no permanent text on screen). */
+    public void setStatus(String text) {
+        lastStatus = text;
+        if (overlay != null) overlay.setCaption(text);
+    }
+
+    /** A short message the user should see: the orb appears with it for a few seconds. */
+    public void notice(String text) {
+        lastStatus = text;
+        if (overlay != null) overlay.showOrb(text, 3500);
     }
 
     public void speak(String text) {
@@ -275,7 +265,7 @@ public class AgentService extends AccessibilityService {
     static final String KEY_LISTEN = "always_listen";
     static final String KEY_WAKE = "wake_word";
     /** Ways speech recognition may write "클로드". */
-    private static final String[] WAKE_WORDS = {"클로드", "클라우드", "글로드", "크로드", "클로두", "claude"};
+    private static final String[] WAKE_WORDS = {"클로드", "클라우드", "글로드", "크로드", "클로두", "클로브", "크로브", "claude"};
     private static final String[] STOP_WORDS = {"멈춰", "멈춤", "그만", "정지", "스톱", "취소"};
     private static final String[] MIC_OFF_WORDS = {"듣기꺼", "듣기종료", "듣기그만", "마이크꺼"};
     private static final long WAKE_WINDOW_MS = 8000;
@@ -297,11 +287,13 @@ public class AgentService extends AccessibilityService {
     private void setListening(boolean on, String offMessage) {
         if (on) {
             if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
-                setStatus("Claude Ride 앱에서 마이크 권한을 먼저 허용해 주세요");
+                notice("Claude Ride 앱에서 마이크 권한을 먼저 허용해 주세요");
+                updateMicUi();
                 return;
             }
             if (!SpeechRecognizer.isRecognitionAvailable(this)) {
-                setStatus("이 폰에서 음성 인식을 쓸 수 없어요");
+                notice("이 폰에서 음성 인식을 쓸 수 없어요");
+                updateMicUi();
                 return;
             }
         }
@@ -311,27 +303,20 @@ public class AgentService extends AccessibilityService {
         if (on) {
             errorStreak = 0;
             wakeUntil = 0;
-            setStatus(wakeWordOn() ? "계속 듣는 중 · \"클로드, ○○ 해 줘\"라고 말하세요"
-                    : "계속 듣는 중 · 말하면 바로 실행해요");
+            if (offMessage != null) notice(offMessage);
             listenNow();
         } else {
             if (recognizer != null) recognizer.cancel();
             recognizerActive = false;
-            if (offMessage != null) setStatus(offMessage);
+            wakeUntil = 0;
+            if (overlay != null) overlay.hideOrb();
+            if (offMessage != null) notice(offMessage);
         }
         updateMicUi();
     }
 
     private void updateMicUi() {
-        if (micButton == null) return;
-        if (listening) {
-            GradientDrawable bg = new GradientDrawable();
-            bg.setColor(0xFFE5484D);
-            bg.setCornerRadius(dp(16));
-            micButton.setBackground(bg);
-        } else {
-            micButton.setBackground(null);
-        }
+        if (overlay != null) overlay.setListening(listening);
     }
 
     private void scheduleListen(long delayMs) {
@@ -389,15 +374,27 @@ public class AgentService extends AccessibilityService {
     private final RecognitionListener recognitionListener = new RecognitionListener() {
         @Override public void onReadyForSpeech(Bundle b) { }
         @Override public void onBeginningOfSpeech() { }
-        @Override public void onRmsChanged(float v) { }
+        @Override public void onRmsChanged(float v) { if (overlay != null) overlay.setLevel(v); }
         @Override public void onBufferReceived(byte[] b) { }
         @Override public void onEndOfSpeech() { }
         @Override public void onEvent(int t, Bundle b) { }
 
         @Override public void onPartialResults(Bundle b) {
-            if (agent != null) return; // keep showing the task's progress
+            if (agent != null || overlay == null) return;
             ArrayList<String> r = b.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION);
-            if (r != null && !r.isEmpty() && !r.get(0).trim().isEmpty()) setStatus("🎤 " + r.get(0).trim());
+            if (r == null || r.isEmpty() || r.get(0).trim().isEmpty()) return;
+            String p = r.get(0).trim();
+            if (!wakeWordOn()) {
+                overlay.showOrb(p, WAKE_WINDOW_MS);
+                return;
+            }
+            String after = afterWakeWord(p);
+            if (after != null) {
+                // "클로드" heard: show the orb right away, while the user is still talking.
+                overlay.showOrb(after.isEmpty() ? "듣고 있어요…" : after, WAKE_WINDOW_MS);
+            } else if (android.os.SystemClock.uptimeMillis() < wakeUntil) {
+                overlay.setCaption(p);
+            }
         }
 
         @Override public void onResults(Bundle b) {
@@ -459,7 +456,7 @@ public class AgentService extends AccessibilityService {
     private void heard(String text) {
         String n = norm(text);
         if (containsAny(n, MIC_OFF_WORDS)) {
-            setListening(false, "듣기를 껐어요");
+            setListening(false, "듣기를 껐어요 · 아이콘을 길게 누르면 다시 켜져요");
             speak("듣기를 껐어요");
             return;
         }
@@ -468,7 +465,7 @@ public class AgentService extends AccessibilityService {
             if (containsAny(n, STOP_WORDS)) {
                 stopTask();
                 if (tts != null) tts.stop();
-                setStatus("멈췄어요");
+                notice("멈췄어요");
             }
             return;
         }
@@ -478,13 +475,13 @@ public class AgentService extends AccessibilityService {
             String after = afterWakeWord(text);
             if (after == null) {
                 if (now > wakeUntil) {
-                    setStatus("계속 듣는 중 · \"클로드, ○○ 해 줘\"라고 말하세요");
+                    if (overlay != null && overlay.orbVisible()) overlay.hideOrb();
                     return; // not addressed to Claude
                 }
             } else if (after.isEmpty()) {
+                // Only "클로드": keep the orb up and take the next phrase as the command.
                 wakeUntil = now + WAKE_WINDOW_MS;
-                setStatus("네, 말씀하세요");
-                speak("네");
+                if (overlay != null) overlay.showOrb("듣고 있어요…", WAKE_WINDOW_MS);
                 return;
             } else {
                 command = after;
@@ -493,8 +490,11 @@ public class AgentService extends AccessibilityService {
         }
         String c = norm(command);
         if (c.length() < 2) return;
-        if (containsAny(c, STOP_WORDS) && c.length() <= 4) return; // "그만" with nothing running
-        setStatus("명령: " + command);
+        if (containsAny(c, STOP_WORDS) && c.length() <= 4) { // "그만" with nothing running
+            if (overlay != null) overlay.hideOrb();
+            return;
+        }
+        if (overlay != null) overlay.showOrb("“" + command + "”", 1400);
         startTask(command);
     }
 
@@ -502,7 +502,7 @@ public class AgentService extends AccessibilityService {
 
     /** Takes a screenshot (hides the floating panel while capturing). Runs on a worker thread. */
     public Bitmap capture() throws Exception {
-        main.post(() -> { if (panel != null) panel.setVisibility(View.INVISIBLE); });
+        if (overlay != null) overlay.setHiddenForCapture(true);
         if (cursor != null) cursor.setHidden(true);
         Thread.sleep(60);
         try {
@@ -528,7 +528,7 @@ public class AgentService extends AccessibilityService {
             }
             throw new Exception("화면을 캡처하지 못했어요");
         } finally {
-            main.post(() -> { if (panel != null) panel.setVisibility(View.VISIBLE); });
+            if (overlay != null) overlay.setHiddenForCapture(false);
             if (cursor != null) cursor.setHidden(false);
         }
     }

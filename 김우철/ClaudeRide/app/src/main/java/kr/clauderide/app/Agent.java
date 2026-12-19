@@ -83,7 +83,7 @@ public class Agent implements Runnable {
             "asks to send it (e.g. '보내', '전송', '보내줘'), to the person or room the user named.\n" +
             "- If a needed step was not clearly asked for, stop and call done explaining what you need. Never type " +
             "passwords or verification codes.\n" +
-            "- The dark floating panel (🎤 / ■) and the orange pointer belong to this app; ignore them.";
+            "- The small orange spark icon, the orange orb and the orange pointer belong to this app; ignore them.";
 
     private static JSONArray tools() throws Exception {
         JSONArray t = new JSONArray();
@@ -147,7 +147,8 @@ public class Agent implements Runnable {
         RunLog.start(svc, command, model);
         if (key.isEmpty()) {
             RunLog.error("API 키 없음");
-            say("API 키가 없어요. Claude Ride 앱에서 키를 먼저 저장해 주세요.");
+            svc.notice("API 키가 없어요. Claude Ride 앱에서 키를 저장해 주세요");
+            svc.speak("API 키가 없어요. Claude Ride 앱에서 키를 먼저 저장해 주세요.");
             RunLog.end("API 키 없음");
             svc.onAgentFinished(this);
             return;
@@ -246,14 +247,14 @@ public class Agent implements Runnable {
         } catch (InterruptedException ignored) {
         } catch (ClaudeClient.ApiException e) {
             if (!stopped) {
-                svc.setStatus("오류: " + e.getMessage() + (e.fatal ? "" : " · 앱에서 '오류 보고하기'를 눌러 주세요"));
+                svc.notice("오류: " + e.getMessage() + (e.fatal ? "" : " · 앱에서 '오류 보고하기'를 눌러 주세요"));
                 svc.speak(e.getMessage());
                 outcome = "API 오류: " + e.getMessage();
             }
         } catch (Exception e) {
             if (!stopped) {
                 RunLog.error("예상 못 한 오류: " + e + stack(e));
-                svc.setStatus("오류: " + e.getMessage() + " · 앱에서 '오류 보고하기'를 눌러 주세요");
+                svc.notice("오류: " + e.getMessage() + " · 앱에서 '오류 보고하기'를 눌러 주세요");
                 svc.speak("오류가 났어요.");
                 outcome = "오류: " + e;
             }

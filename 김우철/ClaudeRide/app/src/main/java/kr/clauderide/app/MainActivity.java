@@ -123,16 +123,34 @@ public class MainActivity extends Activity {
         root.addView(group);
 
         label(root, "5. 명령하기", 18, true);
-        TextView tip = label(root, "화면에 떠 있는 🎤를 한 번 누르면 빨갛게 바뀌고, 다시 누를 때까지 계속 들어요.\n"
-                + "• 호출어가 켜져 있으면 \"클로드, 유튜브 열어 줘\"처럼 앞에 '클로드'를 붙여 말하세요. '클로드'만 말하고 잠깐 뒤에 명령해도 돼요.\n"
-                + "• 실행 중에 \"멈춰\" / \"그만\"이라고 하면 멈추고, \"듣기 꺼\"라고 하면 듣기가 꺼져요. ■는 바로 멈춤.\n"
+        TextView tip = label(root, "\"클로드\"라고 부르면 화면 가운데에 주황색 동그라미가 나타나서 듣고 있어요. 이어서 할 일을 말하세요.\n"
+                + "• 한 번에 \"클로드, 유튜브 열어 줘\"라고 해도 되고, \"클로드\"만 부른 뒤 잠깐 있다가 말해도 돼요.\n"
+                + "• 화면 가장자리의 작은 주황 아이콘: 누르면 부르기, 일하는 중(빙글빙글)에 누르면 멈춤, 길게 누르면 듣기 끄기/켜기, 끌어서 옮기기.\n"
+                + "• 실행 중에 \"멈춰\" / \"그만\"이라고 해도 멈춰요. \"듣기 꺼\"라고 하면 듣기가 꺼져요.\n"
                 + "• Claude가 누르는 곳에는 주황색 화살표가 움직여서 보여 줘요.", 13, false);
         tip.setPadding(0, 0, 0, dp(4));
+        CheckBox listen = new CheckBox(this);
+        listen.setText("계속 듣기 (\"클로드\"라고 부르면 대답해요)");
+        listen.setChecked(prefs.getBoolean(AgentService.KEY_LISTEN, true));
+        listen.setOnCheckedChangeListener((b, on) -> {
+            prefs.edit().putBoolean(AgentService.KEY_LISTEN, on).apply();
+            if (AgentService.instance != null) AgentService.instance.applyPrefs();
+        });
+        root.addView(listen);
         CheckBox wake = new CheckBox(this);
         wake.setText("'클로드'라고 부를 때만 실행 (추천: TV·유튜브 소리나 옆 사람 말로 잘못 실행되는 걸 막아요)");
         wake.setChecked(prefs.getBoolean(AgentService.KEY_WAKE, true));
         wake.setOnCheckedChangeListener((b, on) -> prefs.edit().putBoolean(AgentService.KEY_WAKE, on).apply());
         root.addView(wake);
+        CheckBox hide = new CheckBox(this);
+        hide.setText("작은 아이콘 숨기기 (부를 때만 동그라미가 나타나요. 계속 듣기가 켜져 있어야 해요)");
+        hide.setChecked(prefs.getBoolean(AgentService.KEY_HIDE_BUBBLE, false));
+        hide.setOnCheckedChangeListener((b, on) -> {
+            prefs.edit().putBoolean(AgentService.KEY_HIDE_BUBBLE, on).apply();
+            if (on && !prefs.getBoolean(AgentService.KEY_LISTEN, true)) listen.setChecked(true);
+            if (AgentService.instance != null) AgentService.instance.applyPrefs();
+        });
+        root.addView(hide);
         commandBox = new EditText(this);
         commandBox.setHint("예: 유튜브 열고 날씨 검색해 줘");
         root.addView(commandBox);
