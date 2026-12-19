@@ -42,7 +42,7 @@ jobs:
           KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
         run: |
           if [ -z "$KEYSTORE_BASE64" ]; then
-            echo "::error::KEYSTORE_BASE64 시크릿이 없어요 (Settings → Secrets and variables → Actions)"
+            echo "::error::KEYSTORE_BASE64 시크릿이 없어요 (Settings → Secrets and variables → Actions → New repository secret)"
             exit 1
           fi
           echo "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/release.jks"
