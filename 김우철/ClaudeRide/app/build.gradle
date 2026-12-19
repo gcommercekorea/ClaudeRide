@@ -1,0 +1,51 @@
+plugins {
+    id 'com.android.application'
+}
+
+// Release signing key: supplied by environment variables (GitHub Actions secrets, or a local shell).
+// The keystore itself is never committed.
+def keystorePath = System.getenv('CR_KEYSTORE')
+def hasReleaseKey = keystorePath != null && !keystorePath.isEmpty() && file(keystorePath).exists()
+
+// Version: CI passes -PappVersionCode=<n> (increasing with every build); local builds use 3.
+def appVersionCode = (project.findProperty('appVersionCode') ?: '3').toString().toInteger()
+
+android {
+    namespace 'kr.clauderide.app'
+    compileSdk 35
+
+    defaultConfig {
+        applicationId 'kr.clauderide.app'
+        minSdk 30
+        targetSdk 35
+        versionCode appVersionCode
+        versionName "0.3.${appVersionCode}"
+    }
+
+    signingConfigs {
+        release {
+            if (hasReleaseKey) {
+                storeFile file(keystorePath)
+                storePassword System.getenv('CR_KEYSTORE_PASSWORD')
+                keyAlias System.getenv('CR_KEY_ALIAS') ?: 'clauderide'
+                keyPassword System.getenv('CR_KEY_PASSWORD') ?: System.getenv('CR_KEYSTORE_PASSWORD')
+            }
+        }
+    }
+
+    buildTypes {
+        release {
+            minifyEnabled false
+            signingConfig hasReleaseKey ? signingConfigs.release : signingConfigs.debug
+        }
+        debug {
+            // Sign debug builds with the release key too when it is available, so either APK can update the other.
+            if (hasReleaseKey) signingConfig signingConfigs.release
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+}

@@ -1,0 +1,11 @@
+# 서명 키와 비밀번호는 절대 저장소에 올리지 않습니다 (GitHub Actions 시크릿에만 둡니다).
+*.jks
+*.keystore
+*.p12
+password.txt
+.gradle/
+build/
+local.properties
+.idea/
+*.iml
+.DS_Store
