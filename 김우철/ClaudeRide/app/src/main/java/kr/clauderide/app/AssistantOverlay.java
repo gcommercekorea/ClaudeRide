@@ -34,7 +34,10 @@ final class AssistantOverlay {
         void onBubbleTap();
         void onBubbleLongPress();
         void onOrbTap();
+        void onStopTap();
     }
+
+    static final int BAR_LISTENING = 0, BAR_THINKING = 1, BAR_SPEAKING = 2;
 
     static final int ORANGE = 0xFFD97757;
 
@@ -54,6 +57,15 @@ final class AssistantOverlay {
     private volatile boolean orbVisible;
     private final Runnable hideOrb = this::hideOrbNow;
 
+    // Session bar (top pill: voice bars | stop) and the caption bubble under it.
+    private LinearLayout bar;
+    private VoiceBars bars;
+    private WindowManager.LayoutParams barLp;
+    private TextView barCaption;
+    private WindowManager.LayoutParams captionLp;
+    private volatile boolean barVisible;
+    private final Runnable hideCaption = () -> { if (barCaption != null) barCaption.setVisibility(View.GONE); };
+
     AssistantOverlay(Context ctx, WindowManager wm, Handler main, Actions actions) {
         this.ctx = ctx;
         this.wm = wm;
@@ -71,6 +83,7 @@ final class AssistantOverlay {
     void attach(boolean hideBubble) {
         bubbleHidden = hideBubble;
         createOrb();
+        createBar();
         createBubble();
     }
 
@@ -79,8 +92,12 @@ final class AssistantOverlay {
         main.removeCallbacks(hideOrb);
         try { if (bubble != null) wm.removeView(bubble); } catch (Exception ignored) { }
         try { if (orbRoot != null) wm.removeView(orbRoot); } catch (Exception ignored) { }
+        try { if (bar != null) wm.removeView(bar); } catch (Exception ignored) { }
+        try { if (barCaption != null) wm.removeView(barCaption); } catch (Exception ignored) { }
         bubble = null;
         orbRoot = null;
+        bar = null;
+        barCaption = null;
     }
 
     private void createBubble() {
@@ -170,6 +187,120 @@ final class AssistantOverlay {
         try { wm.addView(orbRoot, orbLp); } catch (Exception e) { orbRoot = null; }
     }
 
+    private void createBar() {
+        bar = new LinearLayout(ctx);
+        bar.setOrientation(LinearLayout.HORIZONTAL);
+        bar.setGravity(Gravity.CENTER_VERTICAL);
+        GradientDrawable bg = new GradientDrawable();
+        bg.setColor(0xF2141414);
+        bg.setCornerRadius(dp(24));
+        bar.setBackground(bg);
+        bar.setPadding(dp(14), dp(6), dp(10), dp(6));
+        bar.setElevation(dp(6));
+        bars = new VoiceBars(ctx);
+        bar.addView(bars, new LinearLayout.LayoutParams(dp(34), dp(30)));
+        View divider = new View(ctx);
+        divider.setBackgroundColor(0x40FFFFFF);
+        LinearLayout.LayoutParams dlp = new LinearLayout.LayoutParams(dp(1), dp(20));
+        dlp.leftMargin = dp(12);
+        dlp.rightMargin = dp(6);
+        bar.addView(divider, dlp);
+        TextView stop = new TextView(ctx);
+        stop.setText("■");
+        stop.setTextColor(0xFFFF5A52);
+        stop.setTextSize(18);
+        stop.setGravity(Gravity.CENTER);
+        stop.setPadding(dp(8), 0, dp(8), dp(2));
+        stop.setContentDescription("대화 끝내기");
+        stop.setOnClickListener(v -> actions.onStopTap());
+        bar.addView(stop, new LinearLayout.LayoutParams(dp(36), dp(34)));
+        bar.setVisibility(View.GONE);
+        barLp = new WindowManager.LayoutParams(
+                WindowManager.LayoutParams.WRAP_CONTENT, WindowManager.LayoutParams.WRAP_CONTENT,
+                WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE | WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+                        | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                PixelFormat.TRANSLUCENT);
+        barLp.gravity = Gravity.TOP | Gravity.CENTER_HORIZONTAL;
+        barLp.y = dp(34);
+        try { wm.addView(bar, barLp); } catch (Exception e) { bar = null; }
+
+        barCaption = new TextView(ctx);
+        barCaption.setTextColor(Color.WHITE);
+        barCaption.setTextSize(16);
+        barCaption.setMaxWidth(dp(320));
+        barCaption.setMaxLines(4);
+        barCaption.setEllipsize(android.text.TextUtils.TruncateAt.START);
+        barCaption.setPadding(dp(14), dp(8), dp(14), dp(8));
+        GradientDrawable cbg = new GradientDrawable();
+        cbg.setColor(0xF2141414);
+        cbg.setCornerRadius(dp(18));
+        barCaption.setBackground(cbg);
+        barCaption.setVisibility(View.GONE);
+        captionLp = new WindowManager.LayoutParams(
+                WindowManager.LayoutParams.WRAP_CONTENT, WindowManager.LayoutParams.WRAP_CONTENT,
+                WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE | WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+                        | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                PixelFormat.TRANSLUCENT);
+        captionLp.gravity = Gravity.TOP | Gravity.CENTER_HORIZONTAL;
+        captionLp.y = dp(86);
+        try { wm.addView(barCaption, captionLp); } catch (Exception e) { barCaption = null; }
+    }
+
+    // ------------------------------------------------------------------------------------ session bar
+
+    boolean barVisible() { return barVisible; }
+
+    void showSessionBar() {
+        barVisible = true;
+        main.post(() -> {
+            if (bar == null) return;
+            bar.setVisibility(View.VISIBLE);
+            barLp.flags &= ~WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE;
+            try { wm.updateViewLayout(bar, barLp); } catch (Exception ignored) { }
+        });
+    }
+
+    void hideSessionBar() {
+        barVisible = false;
+        main.post(() -> {
+            main.removeCallbacks(hideCaption);
+            if (barCaption != null) barCaption.setVisibility(View.GONE);
+            if (bar == null) return;
+            bar.setVisibility(View.GONE);
+            barLp.flags |= WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE;
+            try { wm.updateViewLayout(bar, barLp); } catch (Exception ignored) { }
+        });
+    }
+
+    void setBarMode(int mode) {
+        main.post(() -> { if (bars != null) bars.setMode(mode); });
+    }
+
+    void setBarLevel(float rmsDb) {
+        if (!barVisible) return;
+        float l = Math.max(0f, Math.min(1f, (rmsDb + 2f) / 12f));
+        main.post(() -> { if (bars != null) bars.setLevel(l); });
+    }
+
+    /** Caption under the bar: what the user is saying (user=true) or what Claude says/does. */
+    void setBarCaption(String text, boolean user, long holdMs) {
+        if (!barVisible) return;
+        main.post(() -> {
+            if (barCaption == null) return;
+            main.removeCallbacks(hideCaption);
+            if (text == null || text.isEmpty()) {
+                barCaption.setVisibility(View.GONE);
+                return;
+            }
+            barCaption.setText(text);
+            barCaption.setTextColor(user ? Color.WHITE : 0xFFFFD2C2);
+            barCaption.setVisibility(View.VISIBLE);
+            if (holdMs > 0) main.postDelayed(hideCaption, holdMs);
+        });
+    }
+
     // ------------------------------------------------------------------------------------ bubble
 
     void setBubbleHidden(boolean hidden) {
@@ -246,8 +377,11 @@ final class AssistantOverlay {
     /** Hides everything for a screenshot so Claude never sees it. */
     void setHiddenForCapture(boolean hidden) {
         main.post(() -> {
-            if (bubble != null && !bubbleHidden) bubble.setVisibility(hidden ? View.INVISIBLE : View.VISIBLE);
-            if (orbRoot != null && orbVisible) orbRoot.setVisibility(hidden ? View.INVISIBLE : View.VISIBLE);
+            int v = hidden ? View.INVISIBLE : View.VISIBLE;
+            if (bubble != null && !bubbleHidden) bubble.setVisibility(v);
+            if (orbRoot != null && orbVisible) orbRoot.setVisibility(v);
+            if (bar != null && barVisible) bar.setVisibility(v);
+            if (barCaption != null && barCaption.getVisibility() != View.GONE) barCaption.setVisibility(v);
         });
     }
 
@@ -356,6 +490,41 @@ final class AssistantOverlay {
             c.drawCircle(cx, cy, base, core);
             drawSpark(c, cx, cy, base * 0.5f, (t / 25f) % 360, spark);
             c.restore();
+            postInvalidateOnAnimation();
+        }
+    }
+
+    /** Five rounded bars: follow the voice while listening, wave while thinking, pulse while speaking. */
+    private static final class VoiceBars extends View {
+        private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final RectF r = new RectF();
+        private final float[] shown = new float[5];
+        private int mode = BAR_LISTENING;
+        private float level;
+
+        VoiceBars(Context c) { super(c); }
+
+        void setMode(int m) { mode = m; invalidate(); }
+        void setLevel(float l) { level = l; }
+
+        @Override protected void onDraw(Canvas c) {
+            float w = getWidth(), h = getHeight();
+            int n = shown.length;
+            float gap = w / (n * 2f), bw = gap;
+            long t = SystemClock.uptimeMillis();
+            paint.setColor(mode == BAR_LISTENING ? 0xFF7CC4FF : ORANGE);
+            for (int i = 0; i < n; i++) {
+                float target;
+                double ph = t / 140.0 + i * 0.9;
+                if (mode == BAR_THINKING) target = 0.35f + 0.3f * (float) Math.sin(t / 180.0 - i * 0.7);
+                else if (mode == BAR_SPEAKING) target = 0.35f + 0.45f * (float) Math.abs(Math.sin(ph) * Math.cos(ph * 0.53));
+                else target = 0.18f + level * (0.55f + 0.45f * (float) Math.abs(Math.sin(ph)));
+                shown[i] += (target - shown[i]) * 0.35f;
+                float bh = Math.max(bw, h * Math.min(1f, shown[i]));
+                float x = gap / 2f + i * 2 * gap;
+                r.set(x, (h - bh) / 2f, x + bw, (h + bh) / 2f);
+                c.drawRoundRect(r, bw / 2f, bw / 2f, paint);
+            }
             postInvalidateOnAnimation();
         }
     }

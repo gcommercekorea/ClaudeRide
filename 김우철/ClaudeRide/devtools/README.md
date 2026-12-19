@@ -12,4 +12,4 @@ curl -sLo /tmp/json.jar https://repo1.maven.org/maven2/org/json/json/20240303/js
 mkdir -p /tmp/sim && javac -d /tmp/sim -cp /tmp/json.jar:$CP:$SDK devtools/Sim.java
 CR_TEST_KEY=sk-ant-... java -cp /tmp/sim:/tmp/json.jar:$CP:$SDK kr.clauderide.app.Sim claude-haiku-5-5 "카카오톡 켜고 김철수 채팅방에 ㅎㅎ 입력하고 보내" 3
 ```
-세 번째 인자는 화면 기록을 몇 개 쌓은 뒤 정리할지(작게 주면 기록 정리 경로까지 시험)입니다. API 크레딧이 조금 듭니다.
+환경 변수 `CR_TOOLS=legacy`면 앱 자체 도구로, 아니면 컴퓨터 사용 도구로 시험합니다. 세 번째 인자는 화면 기록을 몇 개 쌓은 뒤 정리할지(작게 주면 기록 정리 경로까지 시험)입니다. API 크레딧이 조금 듭니다.

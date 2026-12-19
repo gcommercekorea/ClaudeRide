@@ -33,6 +33,9 @@ public class ClaudeClient {
     private boolean useBlockBinding = true;
     private boolean useAutoCache = true;
     private boolean useEffort = true;
+    private boolean useToolset = true;
+    /** Lower effort = less thinking before acting = faster replies (the user wants it to feel live). */
+    private String effort = "low";
     private StatusListener status;
 
     public ClaudeClient(String apiKey, String model) {
@@ -50,7 +53,13 @@ public class ClaudeClient {
     public interface BlockListener {
         /** parseError is non-null when a tool call's input could not be read (it must not be executed). */
         void onBlock(JSONObject block, String parseError) throws Exception;
+
+        /** Text as it streams in, so it can be spoken sentence by sentence before the reply is complete. */
+        default void onTextDelta(String delta) { }
     }
+
+    /** Whether the official computer-use toolset is in use (false after the API rejected it). */
+    public boolean usingToolset() { return useToolset; }
 
     /** An API failure, already classified and explained in Korean. */
     public static class ApiException extends Exception {
@@ -83,7 +92,7 @@ public class ClaudeClient {
         if (l != null) l.onStatus(s);
     }
 
-    private JSONObject body(String system, JSONArray tools, JSONArray messages) throws Exception {
+    private JSONObject body(String system, JSONArray tools, JSONArray legacyTools, JSONArray messages) throws Exception {
         JSONObject body = new JSONObject();
         body.put("model", model);
         body.put("max_tokens", MAX_TOKENS);
@@ -92,13 +101,13 @@ public class ClaudeClient {
         body.put("system", new JSONArray().put(new JSONObject().put("type", "text").put("text", system)
                 .put("cache_control", new JSONObject().put("type", "ephemeral"))));
         if (useAutoCache) body.put("cache_control", new JSONObject().put("type", "ephemeral"));
-        body.put("tools", tools);
+        body.put("tools", useToolset || legacyTools == null ? tools : legacyTools);
         body.put("messages", messages);
         JSONObject thinking = new JSONObject().put("type", "adaptive");
         if (useBlockBinding)
             thinking.put("block_binding", new JSONObject().put("prefix_mismatch_behavior", "drop_block"));
         body.put("thinking", thinking);
-        if (useEffort) body.put("output_config", new JSONObject().put("effort", "medium"));
+        if (useEffort) body.put("output_config", new JSONObject().put("effort", effort));
         return body;
     }
 
@@ -106,12 +115,13 @@ public class ClaudeClient {
      * Streaming request. Tool calls are handed to the listener the moment they finish streaming, so the phone
      * can act on the first action while Claude is still writing the next one.
      */
-    public Result stream(String system, JSONArray tools, JSONArray messages, BlockListener listener) throws Exception {
+    public Result stream(String system, JSONArray tools, JSONArray legacyTools, JSONArray messages,
+                         BlockListener listener) throws Exception {
         long started = System.currentTimeMillis();
         Exception last = null;
         boolean strippedThinking = false;
         for (int attempt = 0; attempt < 8; attempt++) {
-            byte[] payload = body(system, tools, messages).toString().getBytes(StandardCharsets.UTF_8);
+            byte[] payload = body(system, tools, legacyTools, messages).toString().getBytes(StandardCharsets.UTF_8);
             HttpURLConnection c = (HttpURLConnection) new URL(URL_MESSAGES).openConnection();
             Result res = new Result();
             boolean toolEmitted = false;
@@ -142,6 +152,13 @@ public class ClaudeClient {
                     if (code == 400 && useBlockBinding && (low.contains("block_binding") || low.contains("beta"))) {
                         useBlockBinding = false; // this account/endpoint doesn't take the option: go without it
                         RunLog.add("API: block_binding 미지원 → 끄고 재시도 (" + shorten(msg) + ")");
+                        attempt--;
+                        continue;
+                    }
+                    if (code == 400 && useToolset && legacyTools != null
+                            && (low.contains("computer_toolset") || low.contains("toolset"))) {
+                        useToolset = false; // fall back to this app's own touch tools
+                        RunLog.add("API: 컴퓨터 사용 도구 미지원 → 앱 자체 도구로 전환 (" + shorten(msg) + ")");
                         attempt--;
                         continue;
                     }
@@ -216,7 +233,12 @@ public class ClaudeClient {
                             JSONObject d = ev.getJSONObject("delta");
                             switch (d.optString("type")) {
                                 case "input_json_delta": buf.append(d.optString("partial_json")); break;
-                                case "text_delta": buf.append(d.optString("text")); break;
+                                case "text_delta": {
+                                    String t = d.optString("text");
+                                    buf.append(t);
+                                    listener.onTextDelta(t);
+                                    break;
+                                }
                                 case "thinking_delta": buf.append(d.optString("thinking")); break;
                                 case "signature_delta": sig.append(d.optString("signature")); break;
                                 default: break;

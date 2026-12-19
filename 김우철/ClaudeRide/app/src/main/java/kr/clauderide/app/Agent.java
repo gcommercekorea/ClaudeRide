@@ -2,6 +2,7 @@ package kr.clauderide.app;
 
 import android.content.SharedPreferences;
 import android.graphics.Bitmap;
+import android.graphics.Rect;
 import android.util.Base64;
 
 import org.json.JSONArray;
@@ -10,109 +11,135 @@ import org.json.JSONObject;
 import java.io.ByteArrayOutputStream;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.TimeUnit;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 /**
- * The "brain" loop: screen → Claude → action → repeat.
+ * A live voice session with Claude (like a phone call with someone who can see and use your phone).
  *
- * Self-recovery built in:
- * - API errors are retried (waiting out rate limits); a rejected conversation is rebuilt from a progress summary.
- * - Each action is checked: a tap that changed nothing, a typed text that did not land, or the same action repeated
- *   is reported back to Claude with a screenshot, so it diagnoses and tries another way.
- * - Everything is written to {@link RunLog} so a failure that still gets through can be reported and fixed.
+ * - One conversation lasts the whole session: Claude remembers what was said and done before.
+ * - The user can talk at any time. Words that arrive while Claude is working are passed to it mid-task
+ *   ("아니 그거 말고 ...") so it changes course without starting over.
+ * - Claude controls the phone with Anthropic's computer-use toolset (left_click = tap, scroll, type, key...),
+ *   plus a few phone tools (back/home, open an app, tap by label, circle something on screen).
+ * - After every batch of actions the app attaches a fresh screenshot and element list, so Claude sees the result
+ *   without an extra round trip. Its spoken reply is read aloud sentence by sentence while it is still streaming.
+ * - Self-recovery as before: API errors are retried, a rejected conversation is rebuilt, failed or ineffective
+ *   actions are reported back so Claude tries another way; everything goes to RunLog.
  */
 public class Agent implements Runnable {
 
-    private static final int MAX_STEPS = 40;
+    private static final int MAX_STEPS_PER_TURN = 30;
     private static final int KEEP_SCREENS = 2;
-    /** Old screens are trimmed in batches (not every step) so the cached prefix survives longer. */
     private static final int TRIM_AFTER_SCREENS = 8;
-    private static final int MAX_CONVERSATION_RESETS = 2;
+    private static final int MAX_CONVERSATION_RESETS = 3;
 
-    // Usage of the most recent run, shown in the app.
+    // Usage of the session, shown in the app.
     static volatile long lastInputTokens, lastOutputTokens;
     static volatile int lastSteps;
 
     private final AgentService svc;
-    private final String command;
-    private volatile boolean stopped;
+    private final LinkedBlockingQueue<String> inbox = new LinkedBlockingQueue<>();
+    private volatile boolean stopped, busy, cancelTurn;
 
-    private double scale = 1.0; // model coordinate = screen px * scale
-    private boolean needImage = true; // first look includes a screenshot
-    private final List<String> history = new ArrayList<>(); // short "action → result" lines
+    private double scale = 1.0;           // screenshot px = screen px * scale
+    private int shotW, shotH;             // screenshot size sent to Claude
+    private float cursorX = -1, cursorY = -1; // last pointer position (screen px)
+    private final List<String> history = new ArrayList<>();
     private final List<String> recentActions = new ArrayList<>();
 
-    Agent(AgentService svc, String command) {
+    Agent(AgentService svc, String firstUtterance) {
         this.svc = svc;
-        this.command = command;
+        if (firstUtterance != null && !firstUtterance.trim().isEmpty()) inbox.add(firstUtterance.trim());
     }
+
+    /** Something the user said. Queued if idle; passed in mid-task if Claude is working. */
+    void submit(String text) { inbox.add(text); }
+
+    /** Stop the current task but keep the session (the user said "멈춰"). */
+    void cancelTurn() { cancelTurn = true; }
 
     void stop() { stopped = true; }
 
+    boolean isBusy() { return busy; }
+
     private static final String SYSTEM =
-            "You operate the user's Android phone (usually a Samsung Galaxy, Korean UI) on their behalf using tools.\n" +
-            "Each turn you receive a text list of visible on-screen elements with their center coordinates, and " +
-            "sometimes a screenshot. All coordinates share one pixel space (given each turn).\n" +
-            "Speed matters: the user wants this to feel live.\n" +
-            "- Work from the element list. Prefer tap_element (by its label) for anything that has a label; use tap " +
-            "with coordinates for unlabeled things. Call look when the list is not enough or something went wrong.\n" +
-            "- Chain several actions in one turn when you are confident of the result, e.g. tap a field, type_text, " +
-            "tap the send button. Stop chaining at any step whose result you need to see.\n" +
-            "- Prefer open_url / open_app shortcuts over many taps when they reach the goal directly.\n" +
-            "- Do not write text before tool calls; just call tools.\n" +
-            "- Remote desktop apps (e.g. Chrome Remote Desktop) show a PC screen as video: its contents are only in " +
-            "the screenshot, not in the element list. Read and act on it from the screenshot; a tap there clicks the " +
-            "PC. To type on the PC, open the remote app's keyboard first and check the screenshot that text arrived.\n" +
-            "How-to:\n" +
-            "- Use open_app to launch apps by name instead of searching the home screen.\n" +
-            "- To type: tap the input field first, then type_text (it replaces the field's whole content).\n" +
-            "- Chat apps (KakaoTalk 카카오톡, 메시지, etc.): to open a chat room, tap it in the chat list (use the " +
-            "search icon if it is not visible). After type_text, send by tapping the send button (labels like " +
-            "'전송', '보내기', 'Send'), not press_key enter, which may only add a new line.\n" +
-            "- To scroll down a list, swipe upward (e.g. from 70% to 30% of the height).\n" +
-            "Self-check and recovery:\n" +
-            "- Tool results tell you when something failed, when the screen did not change after a tap, or when you " +
-            "repeated an action. Then diagnose why (look at the screenshot: wrong spot? popup? keyboard covering? " +
-            "not loaded yet?) and try a different approach: another element, scroll, back, wait, open_app again.\n" +
-            "- Try up to 3 different approaches before giving up. Before calling done, make sure the goal is " +
-            "actually visible on screen (e.g. the sent message appears in the chat).\n" +
-            "- Use say for a very short Korean progress update only when something takes long.\n" +
-            "- When finished, call done with a short, friendly Korean summary of the result (it is read aloud).\n" +
+            "You are Claude, talking with the user in a live voice session on their Android phone (usually a " +
+            "Samsung Galaxy with Korean UI). You can see the phone screen and operate it for them.\n" +
+            "Each user turn has what they said (from speech recognition, so expect small mistakes and guess the " +
+            "intent), a screenshot, and a list of on-screen elements with centers in the screenshot's pixel space.\n" +
+            "Talking:\n" +
+            "- Everything you write as text is spoken aloud in Korean. Keep it very short and natural: usually one " +
+            "sentence. No lists, markdown, emoji or long explanations.\n" +
+            "- Questions about the screen or anything else: just answer. Requests to do something: do it with tools.\n" +
+            "- For a multi-step task, you may say one short line first (e.g. '카카오톡 열어 볼게요'), then act.\n" +
+            "- When a task is done, say the result in one short sentence and stop calling tools. That ends your turn; " +
+            "the session stays open and the user may say more.\n" +
+            "- The user can talk while you work. Their new words appear as '(사용자가 방금 말함: ...)'. Follow them; " +
+            "they override the earlier request.\n" +
+            "Operating the phone (it is a touch screen):\n" +
+            "- left_click = tap; double_click = double tap; right_click = long press; left_click_drag = drag; " +
+            "scroll with scroll_direction 'down' to see content further down; type enters text into the focused " +
+            "field (tap the field first); key 'Return' submits, 'BackSpace' deletes, 'ctrl+a' selects all.\n" +
+            "- Phone buttons: phone_key (back, home, recents, notifications, quick_settings). Shortcuts: open_app " +
+            "(launch by name), open_url (web/deep links, often skips many taps). tap_element taps an element by its " +
+            "label from the list (reliable for labeled buttons). highlight circles something on screen to show the user.\n" +
+            "- After your actions you automatically get a new screenshot and element list; call screenshot only " +
+            "after waiting for something to load. Chain several actions in one turn when you are sure of the result.\n" +
+            "- Chat apps (KakaoTalk 카카오톡, 메시지): open the chat room from the list (search if needed), tap the " +
+            "message box, type, then tap the send button (전송/보내기) instead of key Return.\n" +
+            "- Results tell you when an action failed, did not change the screen, or was repeated. Then look at the " +
+            "screenshot, work out why (missed spot, popup, keyboard covering, still loading) and try another way. " +
+            "Try up to 3 different approaches before telling the user what is blocking you.\n" +
             "Safety:\n" +
             "- Never buy, pay, transfer money, post publicly, call, delete data, or change security settings unless " +
-            "the user's command explicitly asks for that exact action. Sending a message is fine when the command " +
-            "asks to send it (e.g. '보내', '전송', '보내줘'), to the person or room the user named.\n" +
-            "- If a needed step was not clearly asked for, stop and call done explaining what you need. Never type " +
+            "the user clearly asked for that exact action in this session. Sending a message is fine when they asked " +
+            "to send it to that person or room.\n" +
+            "- If a risky step was not clearly asked for, ask the user first (one short question). Never type " +
             "passwords or verification codes.\n" +
-            "- The small orange spark icon, the orange orb and the orange pointer belong to this app; ignore them.";
+            "- The small orange spark icon, the dark bar at the top, the orange orb and the orange pointer belong to " +
+            "this app; ignore them.";
 
-    private static JSONArray tools() throws Exception {
+    /** Tools: Anthropic's computer toolset plus phone tools. */
+    private static JSONArray tools(boolean withToolset) throws Exception {
         JSONArray t = new JSONArray();
-        t.put(tool("tap_element", "Tap the on-screen element whose label (text or description) matches. More reliable " +
-                        "than coordinates. Use the label exactly as shown in the element list.",
-                props("label", "string", "long_press", "boolean"), "label"));
-        t.put(tool("tap", "Tap at a point.", props("x", "integer", "y", "integer"), "x", "y"));
-        t.put(tool("long_press", "Long-press at a point.", props("x", "integer", "y", "integer"), "x", "y"));
-        t.put(tool("swipe", "Swipe from (x1,y1) to (x2,y2). Use for scrolling.",
-                props("x1", "integer", "y1", "integer", "x2", "integer", "y2", "integer", "duration_ms", "integer"),
-                "x1", "y1", "x2", "y2"));
-        t.put(tool("type_text", "Replace the content of the focused input field with text (if no field is focused, " +
-                "the visible input field is used).", props("text", "string"), "text"));
+        if (withToolset) {
+            JSONObject off = new JSONObject().put("enabled", false);
+            t.put(new JSONObject().put("type", "computer_toolset_20260801").put("configs", new JSONObject()
+                    .put("hold_key", off).put("middle_click", off)
+                    .put("left_mouse_down", off).put("left_mouse_up", off)));
+        } else {
+            // Fallback when the toolset is not available: this app's own touch tools.
+            t.put(tool("tap", "Tap at a point.", props("x", "integer", "y", "integer"), "x", "y"));
+            t.put(tool("long_press", "Long-press at a point.", props("x", "integer", "y", "integer"), "x", "y"));
+            t.put(tool("swipe", "Swipe from (x1,y1) to (x2,y2). Swipe upward to scroll down.",
+                    props("x1", "integer", "y1", "integer", "x2", "integer", "y2", "integer", "duration_ms", "integer"),
+                    "x1", "y1", "x2", "y2"));
+            t.put(tool("type_text", "Replace the content of the focused input field with text.",
+                    props("text", "string"), "text"));
+            t.put(tool("press_enter", "Submit the focused input (or press the visible send/search button).",
+                    new JSONObject()));
+            t.put(tool("screenshot", "Get a fresh screenshot (after waiting for something to load).", new JSONObject()));
+            t.put(tool("wait", "Wait for the screen to load.", props("duration", "number"), "duration"));
+        }
         JSONObject key = new JSONObject().put("type", "string")
-                .put("enum", new JSONArray().put("back").put("home").put("recents").put("enter")
+                .put("enum", new JSONArray().put("back").put("home").put("recents")
                         .put("notifications").put("quick_settings"));
-        t.put(tool("press_key", "Press a system key. 'enter' submits the focused input (search boxes).",
-                new JSONObject().put("key", key), "key"));
+        t.put(tool("phone_key", "Press an Android system button.", new JSONObject().put("key", key), "key"));
+        t.put(tool("tap_element", "Tap the on-screen element whose label (text or description) matches, as written " +
+                        "in the element list. More reliable than coordinates for labeled buttons.",
+                props("label", "string", "long_press", "boolean"), "label"));
         t.put(tool("open_app", "Launch an installed app by its name (Korean or English).",
                 props("name", "string"), "name"));
-        t.put(tool("open_url", "Open a URL or deep link directly (often skips many taps). Examples: " +
+        t.put(tool("open_url", "Open a URL or deep link directly. Examples: " +
                 "https://www.youtube.com/results?search_query=날씨 , https://m.search.naver.com/search.naver?query=맛집 , " +
                 "https://www.google.com/search?q=... , geo:0,0?q=강남역 , tel:01012345678 (opens dialer only).",
                 props("url", "string"), "url"));
-        t.put(tool("look", "Attach a screenshot to the next turn.", new JSONObject()));
-        t.put(tool("wait", "Wait for the screen to load.", props("seconds", "number"), "seconds"));
-        t.put(tool("say", "Speak a short Korean message to the user aloud.", props("text", "string"), "text"));
-        t.put(tool("done", "Finish the task. summary is read aloud to the user in Korean.",
-                props("summary", "string"), "summary"));
+        t.put(tool("highlight", "Draw a circle on the screen around (x, y) to show the user something, with an " +
+                "optional short label.", props("x", "integer", "y", "integer", "radius", "integer", "label", "string"),
+                "x", "y"));
         return t;
     }
 
@@ -129,12 +156,7 @@ public class Agent implements Runnable {
                 .put("input_schema", new JSONObject().put("type", "object").put("properties", props).put("required", req));
     }
 
-    /** Per-request state shared with the streaming callback. */
-    private static final class Step {
-        final JSONArray results = new JSONArray();
-        boolean finished, usedTool;
-        final StringBuilder plain = new StringBuilder();
-    }
+    // ------------------------------------------------------------------------------------ session loop
 
     @Override
     public void run() {
@@ -144,190 +166,256 @@ public class Agent implements Runnable {
         lastInputTokens = 0;
         lastOutputTokens = 0;
         lastSteps = 0;
-        RunLog.start(svc, command, model);
-        if (key.isEmpty()) {
-            RunLog.error("API 키 없음");
-            svc.notice("API 키가 없어요. Claude Ride 앱에서 키를 저장해 주세요");
-            svc.speak("API 키가 없어요. Claude Ride 앱에서 키를 먼저 저장해 주세요.");
-            RunLog.end("API 키 없음");
-            svc.onAgentFinished(this);
-            return;
-        }
-        ClaudeClient client = new ClaudeClient(key, model);
-        client.setStatusListener(svc::setStatus);
-        svc.setStatus("명령: " + command);
-        JSONArray messages = new JSONArray();
-        JSONArray pendingResults = new JSONArray();
-        int resets = 0;
-        boolean afterReset = false;
-        String outcome = "중단됨";
+        RunLog.start(svc, "(대화 세션)", model);
+        String outcome = "세션 종료";
         try {
-            JSONArray tools = tools();
-            for (int step = 1; step <= MAX_STEPS && !stopped; step++) {
-                lastSteps = step;
-                JSONArray content = new JSONArray();
-                for (int i = 0; i < pendingResults.length(); i++) content.put(pendingResults.get(i));
-                if (messages.length() == 0) content.put(text("사용자 명령: " + command));
-                addObservation(content, needImage, afterReset);
-                needImage = false;
-                afterReset = false;
-                if (stopped) break;
-                JSONObject userMsg = new JSONObject().put("role", "user").put("content", content);
-                messages.put(userMsg);
-                trimOldScreens(messages);
-
-                svc.setStatus("생각 중… (" + step + "단계)");
-                Step st;
-                ClaudeClient.Result resp;
-                final int stepNo = step;
+            if (key.isEmpty()) {
+                RunLog.error("API 키 없음");
+                svc.say("API 키가 없어요. Claude Ride 앱에서 키를 먼저 저장해 주세요.");
+                svc.endSession(null);
+                return;
+            }
+            ClaudeClient client = new ClaudeClient(key, model);
+            client.setStatusListener(s -> svc.status(s));
+            JSONArray toolset = tools(true), legacy = tools(false);
+            JSONArray messages = new JSONArray();
+            JSONArray pending = new JSONArray(); // tool results owed from an interrupted turn
+            int resets = 0;
+            while (!stopped) {
+                String said = inbox.poll(400, TimeUnit.MILLISECONDS);
+                if (said == null) continue;
+                said = said + drainInbox(" ");
+                busy = true;
+                cancelTurn = false;
+                svc.onTurnStarted();
+                RunLog.add("🗣 " + said);
                 try {
-                    Step first = new Step();
-                    st = first;
-                    resp = client.stream(SYSTEM, tools, messages, (block, err) -> onBlock(first, stepNo, block, err));
-                    if (!st.usedTool && "max_tokens".equals(resp.stopReason) && !stopped) {
-                        // Ran out of room before acting: ask again for a short answer (nothing was executed).
-                        RunLog.add("응답이 길이 제한에 걸림 → 다시 요청");
-                        content.put(text("(이전 응답이 너무 길어 잘렸어요. 바로 다음 동작 도구를 호출하세요.)"));
-                        Step second = new Step();
-                        st = second;
-                        resp = client.stream(SYSTEM, tools, messages, (block, err) -> onBlock(second, stepNo, block, err));
-                    }
+                    pending = runTurn(client, toolset, legacy, messages, pending, said);
                 } catch (ClaudeClient.ApiException e) {
                     boolean recoverable = !e.fatal && e.conversation && resets < MAX_CONVERSATION_RESETS;
                     String line = "API " + e.code + ": " + e.getMessage() + " / " + e.detail;
                     if (!recoverable) {
                         RunLog.error(line);
-                        throw e;
+                        svc.say(e.fatal ? e.getMessage() : "오류가 났어요. " + e.getMessage());
+                        if (e.fatal) {
+                            svc.endSession(null);
+                            return;
+                        }
+                    } else {
+                        RunLog.add("⚠ " + line + " → 대화를 새로 시작해서 복구");
+                        resets++;
+                        messages = new JSONArray();
+                        pending = new JSONArray();
+                        inbox.add("(대화 기록에 문제가 생겨 새로 시작해요. 하던 일을 이어서 해 주세요) " + said);
                     }
-                    RunLog.add("⚠ " + line + " → 대화를 새로 시작해서 복구");
-                    // The request was rejected: start a fresh conversation that summarizes what happened so far.
-                    resets++;
-                    svc.setStatus("대화를 정리하고 다시 시도하는 중…");
-                    messages = new JSONArray();
-                    pendingResults = new JSONArray();
-                    needImage = true;
-                    afterReset = true;
-                    step--;
-                    continue;
+                } finally {
+                    busy = false;
+                    svc.onTurnFinished();
                 }
-                if (stopped) break;
-                JSONObject usage = resp.usage;
-                lastInputTokens += usage.optLong("input_tokens") + usage.optLong("cache_read_input_tokens")
-                        + usage.optLong("cache_creation_input_tokens");
-                lastOutputTokens += usage.optLong("output_tokens");
-
-                if ("refusal".equals(resp.stopReason)) {
-                    RunLog.error("Claude가 요청을 거절함 (refusal)");
-                    say("Claude가 이 요청은 처리할 수 없다고 했어요.");
-                    outcome = "거절됨";
-                    return;
-                }
-                if (resp.interrupted) svc.setStatus("응답이 끊겼지만 이어서 진행해요…");
-                if (resp.content.length() > 0)
-                    messages.put(new JSONObject().put("role", "assistant").put("content", resp.content));
-                pendingResults = st.results;
-                if (st.finished) {
-                    outcome = "완료";
-                    return;
-                }
-                if (!st.usedTool) { // model answered in plain text
-                    String s = st.plain.toString().trim();
-                    if (s.isEmpty()) RunLog.error("Claude가 아무 동작 없이 끝냄 (stop_reason=" + resp.stopReason + ")");
-                    say(s.isEmpty() ? "끝났어요." : s);
-                    outcome = "완료 (텍스트 답변)";
-                    return;
-                }
-                svc.waitForIdle(250, 1500); // wait until the screen stops changing
-            }
-            if (!stopped) {
-                RunLog.error("단계 수 초과 (" + MAX_STEPS + ")");
-                say("단계가 너무 많아져서 여기서 멈출게요.");
-                outcome = "단계 초과";
             }
         } catch (InterruptedException ignored) {
-        } catch (ClaudeClient.ApiException e) {
-            if (!stopped) {
-                svc.notice("오류: " + e.getMessage() + (e.fatal ? "" : " · 앱에서 '오류 보고하기'를 눌러 주세요"));
-                svc.speak(e.getMessage());
-                outcome = "API 오류: " + e.getMessage();
-            }
         } catch (Exception e) {
             if (!stopped) {
                 RunLog.error("예상 못 한 오류: " + e + stack(e));
-                svc.notice("오류: " + e.getMessage() + " · 앱에서 '오류 보고하기'를 눌러 주세요");
-                svc.speak("오류가 났어요.");
+                svc.say("오류가 났어요.");
                 outcome = "오류: " + e;
             }
         } finally {
-            if (stopped) outcome = "사용자가 멈춤";
             RunLog.end(outcome + " · " + lastSteps + "단계, 입력 " + lastInputTokens + " / 출력 " + lastOutputTokens + " 토큰");
-            svc.onAgentFinished(this);
         }
     }
 
+    private String drainInbox(String sep) {
+        StringBuilder sb = new StringBuilder();
+        String s;
+        while ((s = inbox.poll()) != null) sb.append(sep).append(s);
+        return sb.toString();
+    }
+
+    /** Per-request state shared with the streaming callback. */
+    private static final class Step {
+        final JSONArray results = new JSONArray();
+        boolean usedTool, batchFailed;
+        final StringBuilder spoken = new StringBuilder();
+        final StringBuilder sentence = new StringBuilder();
+    }
+
+    private static final Pattern SENTENCE_END = Pattern.compile("[.!?。？！…]\\s|[.!?。？！…]$|\\n");
+
+    /** Runs one user turn: Claude acts and talks until it answers without a tool call. Returns owed tool results. */
+    private JSONArray runTurn(ClaudeClient client, JSONArray toolset, JSONArray legacy, JSONArray messages,
+                              JSONArray pending, String said) throws Exception {
+        JSONArray content = new JSONArray();
+        for (int i = 0; i < pending.length(); i++) content.put(pending.get(i));
+        if (pending.length() > 0) content.put(text("(이전 작업은 사용자가 말을 걸어서 중단됐어요)"));
+        content.put(text("사용자: " + said));
+        addObservation(content);
+        messages.put(new JSONObject().put("role", "user").put("content", content));
+
+        for (int step = 1; step <= MAX_STEPS_PER_TURN && !stopped; step++) {
+            lastSteps++;
+            trimOldScreens(messages);
+            svc.thinking();
+            Step st = new Step();
+            final int stepNo = step;
+            ClaudeClient.Result resp = client.stream(SYSTEM, toolset, legacy, messages, new ClaudeClient.BlockListener() {
+                @Override public void onBlock(JSONObject block, String err) throws Exception {
+                    onBlockDone(st, stepNo, block, err);
+                }
+                @Override public void onTextDelta(String delta) {
+                    speakAsItStreams(st, delta);
+                }
+            });
+            flushSpeech(st);
+            JSONObject u = resp.usage;
+            lastInputTokens += u.optLong("input_tokens") + u.optLong("cache_read_input_tokens")
+                    + u.optLong("cache_creation_input_tokens");
+            lastOutputTokens += u.optLong("output_tokens");
+            if (stopped) return new JSONArray();
+            if ("refusal".equals(resp.stopReason)) {
+                RunLog.error("Claude가 요청을 거절함 (refusal)");
+                svc.say("그 요청은 도와드리기 어려워요.");
+                // Drop the refused user message so the session can go on; keep any tool results it owed.
+                return owedFrom(messages);
+            }
+            if (resp.content.length() > 0)
+                messages.put(new JSONObject().put("role", "assistant").put("content", resp.content));
+            if (!st.usedTool) {
+                if (st.spoken.length() == 0 && "max_tokens".equals(resp.stopReason))
+                    RunLog.error("응답이 길이 제한에 걸림");
+                RunLog.add("💬 " + st.spoken.toString().trim());
+                return new JSONArray(); // turn finished: Claude answered
+            }
+            JSONArray next = st.results;
+            String interjection = drainInbox(" ").trim();
+            if (cancelTurn) {
+                RunLog.add("■ 사용자가 하던 일을 멈춤");
+                return next; // owed results go first in the next user turn
+            }
+            JSONArray c = new JSONArray();
+            for (int i = 0; i < next.length(); i++) c.put(next.get(i));
+            if (!interjection.isEmpty()) {
+                RunLog.add("🗣 (작업 중) " + interjection);
+                c.put(text("(사용자가 방금 말함: " + interjection + ")"));
+            }
+            svc.waitForIdle(200, 1000); // let the screen settle, then look
+            addObservation(c);
+            messages.put(new JSONObject().put("role", "user").put("content", c));
+        }
+        if (!stopped) {
+            RunLog.error("한 번에 너무 많은 단계 (" + MAX_STEPS_PER_TURN + ")");
+            svc.say("단계가 너무 많아져서 여기서 멈출게요. 어떻게 할까요?");
+            return owedFrom(messages);
+        }
+        return new JSONArray();
+    }
+
+    /** Removes the trailing user message and returns the tool results it carried (still owed to Claude). */
+    private static JSONArray owedFrom(JSONArray messages) throws Exception {
+        JSONArray owed = new JSONArray();
+        if (messages.length() == 0) return owed;
+        JSONObject last = messages.getJSONObject(messages.length() - 1);
+        if (!"user".equals(last.optString("role"))) return owed;
+        messages.remove(messages.length() - 1);
+        JSONArray lc = last.getJSONArray("content");
+        for (int i = 0; i < lc.length(); i++)
+            if ("tool_result".equals(lc.getJSONObject(i).optString("type"))) owed.put(lc.get(i));
+        return owed;
+    }
+
+    // ------------------------------------------------------------------------------------ speaking
+
+    private void speakAsItStreams(Step st, String delta) {
+        st.sentence.append(delta);
+        Matcher m = SENTENCE_END.matcher(st.sentence);
+        int end = -1;
+        while (m.find()) end = m.end();
+        if (end < 0 && st.sentence.length() > 80) end = st.sentence.lastIndexOf(" ") + 1;
+        if (end > 0) {
+            String s = st.sentence.substring(0, end).trim();
+            st.sentence.delete(0, end);
+            if (!s.isEmpty()) {
+                st.spoken.append(s).append(' ');
+                svc.say(s);
+            }
+        }
+    }
+
+    private void flushSpeech(Step st) {
+        String s = st.sentence.toString().trim();
+        st.sentence.setLength(0);
+        if (!s.isEmpty()) {
+            st.spoken.append(s);
+            svc.say(s);
+        }
+    }
+
+    // ------------------------------------------------------------------------------------ tools
+
     /** Runs one tool call the moment it has streamed in, and records its result. */
-    private void onBlock(Step st, int step, JSONObject block, String parseError) throws Exception {
-        if (stopped) return;
-        String type = block.optString("type");
-        if ("text".equals(type)) st.plain.append(block.optString("text"));
-        if (!"tool_use".equals(type)) return;
-        if (st.usedTool) svc.waitForIdle(150, 800); // short gap between chained actions
+    private void onBlockDone(Step st, int step, JSONObject block, String parseError) throws Exception {
+        if (stopped || !"tool_use".equals(block.optString("type"))) return;
+        flushSpeech(st); // say the lead-in sentence before acting
+        if (st.usedTool) svc.waitForIdle(120, 600); // short gap between chained actions
         st.usedTool = true;
         String name = block.getString("name");
+        String toolset = block.optString("toolset_name", "");
         JSONObject in = block.optJSONObject("input");
         if (in == null) in = new JSONObject();
         String result;
-        boolean error = false;
-        if (st.finished) result = "(작업이 이미 끝나서 실행 안 함)";
-        else if (parseError != null) {
+        boolean error;
+        JSONArray image = null;
+        if (cancelTurn) {
+            result = "Not executed: the user interrupted.";
+            error = true;
+        } else if (!toolset.isEmpty() && st.batchFailed) {
+            result = "Not executed: an earlier computer action in this turn failed.";
+            error = true;
+        } else if (parseError != null) {
             result = "실행 안 함: " + parseError + ". 다시 호출하세요.";
             error = true;
         } else {
             try {
-                result = execute(name, in);
+                if ("screenshot".equals(name) || "zoom".equals(name)) {
+                    image = "zoom".equals(name) ? zoomImage(in) : screenshotImage();
+                    result = "ok";
+                } else {
+                    result = execute(name, in);
+                }
             } catch (InterruptedException ie) {
                 throw ie;
             } catch (Exception e) {
                 result = "오류: " + e;
             }
-            if (isFailure(result)) error = true;
-            result = checkRepeat(name, in, result);
+            error = isFailure(result);
+            if (!error) result = checkRepeat(name, in, result);
+            if (error && !toolset.isEmpty()) st.batchFailed = true;
         }
-        if ("done".equals(name)) st.finished = true;
-        if (error) needImage = true;
         String line = name + " " + shortInput(in) + " → " + result;
         history.add(line);
         RunLog.add((error ? "⚠ " : "") + step + "단계 " + line);
-        JSONObject r = new JSONObject().put("type", "tool_result")
-                .put("tool_use_id", block.getString("id")).put("content", result);
+        JSONObject r = new JSONObject().put("type", "tool_result").put("tool_use_id", block.getString("id"));
+        if (!toolset.isEmpty()) r.put("toolset_name", toolset);
+        if (image != null) r.put("content", image);
+        else r.put("content", error && !result.startsWith("Not executed") ? "Error: " + result : result);
         if (error) r.put("is_error", true);
         st.results.put(r);
     }
 
-    private static String stack(Exception e) {
-        StringBuilder sb = new StringBuilder();
-        StackTraceElement[] st = e.getStackTrace();
-        for (int i = 0; i < Math.min(6, st.length); i++) sb.append("\n    at ").append(st[i]);
-        return sb.toString();
-    }
-
     private static boolean isFailure(String result) {
-        return result.contains("실패") || result.startsWith("오류") || result.contains("못 찾") || result.contains("없어요")
-                || result.contains("화면 변화 없음");
+        return result.startsWith("오류") || result.contains("실패") || result.contains("못 찾") || result.contains("없어요")
+                || result.startsWith("지원하지 않") || result.startsWith("Not executed");
     }
 
-    /** Notices when the same action is repeated, which usually means it is not working. */
     private String checkRepeat(String name, JSONObject in, String result) {
-        if ("wait".equals(name) || "look".equals(name) || "say".equals(name) || "done".equals(name)) return result;
+        if ("wait".equals(name) || "screenshot".equals(name) || "zoom".equals(name) || "highlight".equals(name))
+            return result;
         String sig = name + in;
         recentActions.add(sig);
         if (recentActions.size() > 6) recentActions.remove(0);
         int same = 0;
         for (int i = recentActions.size() - 1; i >= 0 && recentActions.get(i).equals(sig); i--) same++;
-        if (same >= 3) {
-            needImage = true;
-            return result + " (같은 동작을 " + same + "번 반복했어요. 효과가 없으니 원인을 살펴보고 다른 방법을 쓰세요.)";
-        }
+        if (same >= 3) return result + " (같은 동작을 " + same + "번 반복했어요. 효과가 없으니 원인을 살펴보고 다른 방법을 쓰세요.)";
         return result;
     }
 
@@ -336,61 +424,226 @@ public class Agent implements Runnable {
         return s.length() > 120 ? s.substring(0, 120) + "…" : s;
     }
 
-    private void say(String s) {
-        svc.setStatus(s);
-        svc.speak(s);
+    private float px(double shotCoord) { return (float) (shotCoord / scale); }
+
+    private float[] point(JSONObject in, String key) {
+        JSONArray c = in.optJSONArray(key);
+        if (c != null && c.length() >= 2) return new float[]{px(c.optDouble(0)), px(c.optDouble(1))};
+        if (in.has("x") && in.has("y")) return new float[]{px(in.optDouble("x")), px(in.optDouble("y"))};
+        if (cursorX >= 0) return new float[]{cursorX, cursorY};
+        return null;
     }
+
+    private String execute(String name, JSONObject in) throws Exception {
+        svc.status(describe(name, in));
+        long before = svc.eventCount();
+        switch (name) {
+            // ---- computer toolset members (and the fallback equivalents)
+            case "left_click": case "tap": case "double_click": case "triple_click": {
+                float[] p = point(in, "coordinate");
+                if (p == null) return "오류: 좌표가 필요해요";
+                cursorX = p[0];
+                cursorY = p[1];
+                int times = "double_click".equals(name) ? 2 : "triple_click".equals(name) ? 3 : 1;
+                boolean ok = true;
+                for (int i = 0; i < times && ok; i++) {
+                    ok = svc.tap(p[0], p[1], false);
+                    if (times > 1) Thread.sleep(60);
+                }
+                return ok ? changeCheck(before, "ok") : "탭 실패";
+            }
+            case "right_click": case "long_press": {
+                float[] p = point(in, "coordinate");
+                if (p == null) return "오류: 좌표가 필요해요";
+                cursorX = p[0];
+                cursorY = p[1];
+                return svc.tap(p[0], p[1], true) ? changeCheck(before, "ok (길게 누름)") : "길게 누르기 실패";
+            }
+            case "left_click_drag": {
+                float[] a = point(in, "start_coordinate"), b = point(in, "coordinate");
+                if (a == null || b == null) return "오류: 시작/끝 좌표가 필요해요";
+                cursorX = b[0];
+                cursorY = b[1];
+                return svc.swipe(a[0], a[1], b[0], b[1], 600) ? changeCheck(before, "ok") : "끌기 실패";
+            }
+            case "swipe": {
+                float x1 = px(in.getDouble("x1")), y1 = px(in.getDouble("y1"));
+                float x2 = px(in.getDouble("x2")), y2 = px(in.getDouble("y2"));
+                return svc.swipe(x1, y1, x2, y2, in.optLong("duration_ms", 400)) ? changeCheck(before, "ok") : "스와이프 실패";
+            }
+            case "mouse_move": {
+                float[] p = point(in, "coordinate");
+                if (p == null) return "오류: 좌표가 필요해요";
+                cursorX = p[0];
+                cursorY = p[1];
+                svc.pointAt(p[0], p[1]);
+                return "ok";
+            }
+            case "cursor_position":
+                return cursorX < 0 ? "X=0, Y=0"
+                        : "X=" + Math.round(cursorX * scale) + ", Y=" + Math.round(cursorY * scale);
+            case "scroll": {
+                float[] p = point(in, "coordinate");
+                int[] size = svc.screenSize();
+                float cx = p != null ? p[0] : size[0] / 2f, cy = p != null ? p[1] : size[1] / 2f;
+                int amount = Math.max(1, Math.min(10, in.optInt("scroll_amount", 3)));
+                float dist = Math.min(0.7f, 0.12f * amount);
+                String dir = in.optString("scroll_direction", "down");
+                float dx = 0, dy = 0;
+                switch (dir) {
+                    case "down": dy = -dist * size[1]; break;   // content moves up: finger swipes up
+                    case "up": dy = dist * size[1]; break;
+                    case "right": dx = -dist * size[0]; break;
+                    case "left": dx = dist * size[0]; break;
+                    default: return "오류: scroll_direction은 up/down/left/right";
+                }
+                float sx = clamp(cx - dx / 2, size[0]), sy = clamp(cy - dy / 2, size[1]);
+                float ex = clamp(cx + dx / 2, size[0]), ey = clamp(cy + dy / 2, size[1]);
+                return svc.swipe(sx, sy, ex, ey, 350) ? changeCheck(before, "ok") : "스크롤 실패";
+            }
+            case "type":
+                return svc.typeText(in.optString("text"), true);
+            case "type_text":
+                return svc.typeText(in.optString("text"), false);
+            case "key":
+                return svc.computerKey(in.optString("text"), Math.max(1, Math.min(20, in.optInt("repeat", 1))));
+            case "press_enter":
+                return svc.computerKey("Return", 1);
+            case "wait": {
+                double sec = in.optDouble("duration", in.optDouble("seconds", 1));
+                Thread.sleep((long) (Math.max(0.2, Math.min(sec, 10)) * 1000));
+                return "ok";
+            }
+            // ---- phone tools
+            case "phone_key":
+                return svc.pressKey(in.optString("key"));
+            case "tap_element": {
+                String r = svc.tapElement(in.optString("label"), in.optBoolean("long_press", false));
+                return r.startsWith("눌렀") ? changeCheck(before, r) : r;
+            }
+            case "open_app": {
+                String r = svc.openApp(in.optString("name"));
+                Thread.sleep(300);
+                svc.waitForIdle(250, 2000);
+                return r;
+            }
+            case "open_url": {
+                String r = svc.openUrl(in.optString("url"));
+                Thread.sleep(300);
+                svc.waitForIdle(250, 2000);
+                return r;
+            }
+            case "highlight": {
+                float x = px(in.optDouble("x")), y = px(in.optDouble("y"));
+                float r = in.has("radius") ? px(in.optDouble("radius")) : 0;
+                svc.highlight(x, y, r, in.optString("label", ""));
+                return "ok";
+            }
+            default:
+                return "지원하지 않는 도구예요: " + name;
+        }
+    }
+
+    private static float clamp(float v, int max) { return Math.max(1, Math.min(max - 2, v)); }
+
+    /** Self-check after a touch: if nothing on screen reacted, say so (the tap probably missed). */
+    private String changeCheck(long before, String ok) throws InterruptedException {
+        if (svc.waitForChange(before, 800)) return ok;
+        return ok + " (화면 변화 없음: 빗나갔거나 반응이 없어요. 스크린샷을 보고 확인하세요)";
+    }
+
+    private static String describe(String name, JSONObject in) {
+        switch (name) {
+            case "tap_element": return "'" + in.optString("label") + "' 누르는 중";
+            case "left_click": case "tap": case "double_click": case "triple_click": return "누르는 중";
+            case "right_click": case "long_press": return "길게 누르는 중";
+            case "left_click_drag": case "swipe": return "끄는 중";
+            case "scroll": return "넘기는 중";
+            case "type": case "type_text": return "입력: " + in.optString("text");
+            case "key": return "키: " + in.optString("text");
+            case "phone_key": return "버튼: " + in.optString("key");
+            case "open_app": return in.optString("name") + " 여는 중";
+            case "open_url": return "링크 여는 중";
+            case "wait": return "기다리는 중";
+            default: return "";
+        }
+    }
+
+    // ------------------------------------------------------------------------------------ seeing
 
     private static JSONObject text(String s) throws Exception {
         return new JSONObject().put("type", "text").put("text", s);
     }
 
-    private void addObservation(JSONArray content, boolean withImage, boolean afterReset) throws Exception {
+    private void computeScale() {
         int[] size = svc.screenSize();
         int w = size[0], h = size[1];
-        // Keep the long side ≤ 1280 px and the area ≤ ~1.15 MP so the API does not resize it again.
+        // Long side ≤ 1280 px and ≤ ~1.15 MP: sharp enough to read, small enough to send fast.
         double s = Math.min(1.0, 1280.0 / Math.max(w, h));
         s = Math.min(s, Math.sqrt(1_150_000.0 / ((double) w * h)));
         scale = s;
-        int iw = Math.max(1, (int) Math.round(w * s)), ih = Math.max(1, (int) Math.round(h * s));
-        String elements = svc.describeScreen(s);
-        int count = 0;
-        for (String line : elements.split("\n")) if (line.startsWith("- ")) count++;
-        String app = svc.foregroundApp();
-        boolean remote = isRemoteDesktop(app);
-        if (count < 4 || remote) withImage = true; // little text, or a remote PC video → must see it
-        StringBuilder header = new StringBuilder();
-        if (afterReset && !history.isEmpty()) {
-            // Fresh conversation after a reset: tell Claude what already happened.
-            header.append("(앞선 대화에 문제가 생겨 새로 시작합니다. 지금까지 한 동작:\n");
-            for (int i = Math.max(0, history.size() - 15); i < history.size(); i++)
-                header.append("  ").append(history.get(i)).append('\n');
-            header.append(")\n");
-        }
-        header.append("현재 화면 (좌표계 ").append(iw).append(" x ").append(ih).append(" px, 앱: ").append(app).append(")")
-                .append(remote ? " — 원격 데스크톱: PC 화면은 스크린샷으로만 보입니다" : "").append(". 화면 요소:\n");
-        if (!withImage) {
-            content.put(text(header + elements));
-            return;
-        }
-        Bitmap shot = svc.capture();
-        Bitmap small = Bitmap.createScaledBitmap(shot, iw, ih, true);
-        ByteArrayOutputStream bo = new ByteArrayOutputStream();
-        small.compress(Bitmap.CompressFormat.JPEG, 70, bo);
-        if (small != shot) small.recycle();
-        shot.recycle();
-        String b64 = Base64.encodeToString(bo.toByteArray(), Base64.NO_WRAP);
-
-        content.put(new JSONObject().put("type", "image").put("source", new JSONObject()
-                .put("type", "base64").put("media_type", "image/jpeg").put("data", b64)));
-        content.put(text(header + elements));
+        shotW = Math.max(1, (int) Math.round(w * s));
+        shotH = Math.max(1, (int) Math.round(h * s));
     }
 
-    private static boolean isRemoteDesktop(String pkg) {
-        String p = pkg.toLowerCase(java.util.Locale.ROOT);
-        return p.contains("chromeremotedesktop") || p.contains("remotedesktop") || p.contains("teamviewer")
-                || p.contains("anydesk") || p.contains("rdclient") || p.contains(".rdp") || p.contains("vnc")
-                || p.contains("parsec") || p.contains("splashtop") || p.contains("rustdesk");
+    private JSONObject jpegBlock(Bitmap bmp) throws Exception {
+        ByteArrayOutputStream bo = new ByteArrayOutputStream();
+        bmp.compress(Bitmap.CompressFormat.JPEG, 70, bo);
+        return new JSONObject().put("type", "image").put("source", new JSONObject()
+                .put("type", "base64").put("media_type", "image/jpeg")
+                .put("data", Base64.encodeToString(bo.toByteArray(), Base64.NO_WRAP)));
+    }
+
+    private JSONObject screenshotBlock() throws Exception {
+        computeScale();
+        Bitmap shot = svc.capture();
+        Bitmap small = Bitmap.createScaledBitmap(shot, shotW, shotH, true);
+        try {
+            return jpegBlock(small);
+        } finally {
+            if (small != shot) small.recycle();
+            shot.recycle();
+        }
+    }
+
+    private JSONArray screenshotImage() throws Exception {
+        return new JSONArray().put(screenshotBlock());
+    }
+
+    /** zoom: the region (in screenshot pixels) at full resolution, scaled to fit the screenshot size. */
+    private JSONArray zoomImage(JSONObject in) throws Exception {
+        JSONArray r = in.optJSONArray("region");
+        if (r == null || r.length() < 4) throw new Exception("region [x0,y0,x1,y1]이 필요해요");
+        computeScale();
+        Bitmap shot = svc.capture();
+        try {
+            Rect box = new Rect((int) px(r.getDouble(0)), (int) px(r.getDouble(1)),
+                    (int) px(r.getDouble(2)), (int) px(r.getDouble(3)));
+            if (!box.intersect(0, 0, shot.getWidth(), shot.getHeight()) || box.width() < 2 || box.height() < 2)
+                throw new Exception("영역이 화면 밖이에요");
+            Bitmap crop = Bitmap.createBitmap(shot, box.left, box.top, box.width(), box.height());
+            double f = Math.min((double) shotW / box.width(), (double) shotH / box.height());
+            f = Math.min(f, 2.0);
+            Bitmap out = Bitmap.createScaledBitmap(crop, Math.max(1, (int) (box.width() * f)),
+                    Math.max(1, (int) (box.height() * f)), true);
+            try {
+                return new JSONArray().put(jpegBlock(out));
+            } finally {
+                if (out != crop) out.recycle();
+                crop.recycle();
+            }
+        } finally {
+            shot.recycle();
+        }
+    }
+
+    /** The screen as Claude sees it each step: a screenshot plus the element list (same pixel space). */
+    private void addObservation(JSONArray content) throws Exception {
+        JSONObject shot = screenshotBlock();
+        String elements = svc.describeScreen(scale);
+        String app = svc.foregroundApp();
+        content.put(shot);
+        content.put(text("현재 화면 (좌표계 " + shotW + " x " + shotH + " px, 앱: " + app + "). 화면 요소:\n" + elements));
     }
 
     private static boolean isScreen(JSONObject b) {
@@ -399,8 +652,8 @@ public class Agent implements Runnable {
     }
 
     /**
-     * Replace screenshots/element lists older than the last KEEP_SCREENS turns with a placeholder to save tokens.
-     * This edits history, so it is done in batches: only once TRIM_AFTER_SCREENS full screens have piled up.
+     * Replace screenshots/element lists older than the last KEEP_SCREENS user turns with placeholders to save
+     * tokens. This edits history, so it is done in batches (once TRIM_AFTER_SCREENS screens have piled up).
      */
     private static void trimOldScreens(JSONArray messages) throws Exception {
         int full = 0;
@@ -421,86 +674,20 @@ public class Agent implements Runnable {
                 JSONObject b = c.getJSONObject(j);
                 if ("image".equals(b.optString("type"))) c.put(j, text("(이전 화면 생략)"));
                 else if (isScreen(b)) c.put(j, text("(이전 화면 요소 생략)"));
+                else if ("tool_result".equals(b.optString("type")) && b.optJSONArray("content") != null) {
+                    // An old screenshot/zoom result: keep the result, drop the picture.
+                    JSONArray rc = b.getJSONArray("content");
+                    for (int k = 0; k < rc.length(); k++)
+                        if ("image".equals(rc.getJSONObject(k).optString("type"))) rc.put(k, text("(이전 화면 생략)"));
+                }
             }
         }
     }
 
-    private String execute(String name, JSONObject in) throws Exception {
-        svc.setStatus(describe(name, in));
-        long before = svc.eventCount();
-        switch (name) {
-            case "tap_element": {
-                String r = svc.tapElement(in.getString("label"), in.optBoolean("long_press", false));
-                return r.startsWith("눌렀") ? withChangeCheck(before, r) : r;
-            }
-            case "tap":
-                return svc.tap(px(in.getDouble("x")), px(in.getDouble("y")), false)
-                        ? withChangeCheck(before, "ok") : "탭 실패";
-            case "long_press":
-                return svc.tap(px(in.getDouble("x")), px(in.getDouble("y")), true)
-                        ? withChangeCheck(before, "ok") : "길게 누르기 실패";
-            case "swipe":
-                return svc.swipe(px(in.getDouble("x1")), px(in.getDouble("y1")),
-                        px(in.getDouble("x2")), px(in.getDouble("y2")), in.optLong("duration_ms", 400))
-                        ? withChangeCheck(before, "ok") : "스와이프 실패";
-            case "type_text":
-                return svc.typeText(in.getString("text"));
-            case "press_key":
-                return svc.pressKey(in.getString("key"));
-            case "open_app": {
-                String r = svc.openApp(in.getString("name"));
-                Thread.sleep(400);
-                svc.waitForIdle(300, 2500);
-                return r;
-            }
-            case "open_url": {
-                String r = svc.openUrl(in.getString("url"));
-                Thread.sleep(400);
-                svc.waitForIdle(300, 2500);
-                return r;
-            }
-            case "look":
-                needImage = true;
-                return "다음 턴에 스크린샷을 붙일게요";
-            case "wait":
-                Thread.sleep((long) (Math.max(0.2, Math.min(in.optDouble("seconds", 1), 10)) * 1000));
-                return "ok";
-            case "say":
-                svc.speak(in.getString("text"));
-                return "ok";
-            case "done":
-                say(in.optString("summary", "끝났어요."));
-                return "ok";
-            default:
-                return "모르는 도구: " + name;
-        }
-    }
-
-    /** Self-check after a touch: if nothing on screen reacted, say so (the tap probably missed). */
-    private String withChangeCheck(long before, String ok) throws InterruptedException {
-        if (svc.waitForChange(before, 900)) return ok;
-        needImage = true;
-        return ok + " (화면 변화 없음: 빗나갔거나 반응이 없어요. 스크린샷을 보고 확인하세요)";
-    }
-
-    private float px(double imageCoord) {
-        return (float) (imageCoord / scale);
-    }
-
-    private static String describe(String name, JSONObject in) {
-        switch (name) {
-            case "tap_element": return "'" + in.optString("label") + "' 누르는 중…";
-            case "tap": return "누르는 중…";
-            case "long_press": return "길게 누르는 중…";
-            case "swipe": return "넘기는 중…";
-            case "type_text": return "입력: " + in.optString("text");
-            case "press_key": return "키: " + in.optString("key");
-            case "open_app": return in.optString("name") + " 여는 중…";
-            case "open_url": return "링크 여는 중…";
-            case "look": return "화면 보는 중…";
-            case "wait": return "기다리는 중…";
-            case "say": return in.optString("text");
-            default: return "";
-        }
+    private static String stack(Exception e) {
+        StringBuilder sb = new StringBuilder();
+        StackTraceElement[] st = e.getStackTrace();
+        for (int i = 0; i < Math.min(6, st.length); i++) sb.append("\n    at ").append(st[i]);
+        return sb.toString();
     }
 }

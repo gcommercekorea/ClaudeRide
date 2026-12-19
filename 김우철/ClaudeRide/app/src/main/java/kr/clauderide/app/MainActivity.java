@@ -122,15 +122,18 @@ public class MainActivity extends Activity {
                 prefs.edit().putString(KEY_MODEL, MODELS[id - 1000][0]).apply());
         root.addView(group);
 
-        label(root, "5. 명령하기", 18, true);
-        TextView tip = label(root, "\"클로드\"라고 부르면 화면 가운데에 주황색 동그라미가 나타나서 듣고 있어요. 이어서 할 일을 말하세요.\n"
-                + "• 한 번에 \"클로드, 유튜브 열어 줘\"라고 해도 되고, \"클로드\"만 부른 뒤 잠깐 있다가 말해도 돼요.\n"
-                + "• 화면 가장자리의 작은 주황 아이콘: 누르면 부르기, 일하는 중(빙글빙글)에 누르면 멈춤, 길게 누르면 듣기 끄기/켜기, 끌어서 옮기기.\n"
-                + "• 실행 중에 \"멈춰\" / \"그만\"이라고 해도 멈춰요. \"듣기 꺼\"라고 하면 듣기가 꺼져요.\n"
-                + "• Claude가 누르는 곳에는 주황색 화살표가 움직여서 보여 줘요.", 13, false);
+        label(root, "5. Claude와 대화하기", 18, true);
+        TextView tip = label(root, "대화를 시작하면 위쪽에 작은 막대(음성 막대 | ■)가 생기고, 그동안은 그냥 말하면 돼요. "
+                + "Claude가 화면을 보면서 대답하고 대신 눌러 줘요.\n"
+                + "• 시작: 아래 '대화 시작' 버튼, 화면 가장자리 주황 아이콘 누르기, \"클로드\"라고 부르기, "
+                + "빠른 설정(위에서 두 번 내리기)의 'Claude' 타일, 홈 화면 위젯 'Claude 대화'.\n"
+                + "• 일하는 중에도 말하면 바로 반영해요 (\"아니 그거 말고 …\"). \"멈춰\"는 하던 일만 멈춰요.\n"
+                + "• 끝내기: 위쪽 ■, \"대화 끝\", 또는 3분 동안 말이 없으면 저절로 끝나요.\n"
+                + "• 말하다 잠깐 쉬어도 끊지 않고 기다려요. '…하고', '…는데'처럼 말이 이어질 것 같으면 더 기다려요.", 13, false);
         tip.setPadding(0, 0, 0, dp(4));
+        button(root, "▶ 대화 시작", v -> run(""));
         CheckBox listen = new CheckBox(this);
-        listen.setText("계속 듣기 (\"클로드\"라고 부르면 대답해요)");
+        listen.setText("\"클로드\"라고 부르면 대화 시작 (계속 듣기)");
         listen.setChecked(prefs.getBoolean(AgentService.KEY_LISTEN, true));
         listen.setOnCheckedChangeListener((b, on) -> {
             prefs.edit().putBoolean(AgentService.KEY_LISTEN, on).apply();
@@ -138,12 +141,20 @@ public class MainActivity extends Activity {
         });
         root.addView(listen);
         CheckBox wake = new CheckBox(this);
-        wake.setText("'클로드'라고 부를 때만 실행 (추천: TV·유튜브 소리나 옆 사람 말로 잘못 실행되는 걸 막아요)");
+        wake.setText("대화 중이 아닐 때는 '클로드'라고 부를 때만 시작 (추천: TV·유튜브 소리로 잘못 시작되는 걸 막아요)");
         wake.setChecked(prefs.getBoolean(AgentService.KEY_WAKE, true));
         wake.setOnCheckedChangeListener((b, on) -> prefs.edit().putBoolean(AgentService.KEY_WAKE, on).apply());
         root.addView(wake);
+        CheckBox barge = new CheckBox(this);
+        barge.setText("Claude가 말할 때 끼어들기 (내가 말하면 Claude가 말을 멈추고 들어요. 스피커 소리가 크면 끄세요)");
+        barge.setChecked(prefs.getBoolean(AgentService.KEY_BARGE_IN, true));
+        barge.setOnCheckedChangeListener((b, on) -> {
+            prefs.edit().putBoolean(AgentService.KEY_BARGE_IN, on).apply();
+            if (AgentService.instance != null) AgentService.instance.applyPrefs();
+        });
+        root.addView(barge);
         CheckBox hide = new CheckBox(this);
-        hide.setText("작은 아이콘 숨기기 (부를 때만 동그라미가 나타나요. 계속 듣기가 켜져 있어야 해요)");
+        hide.setText("작은 아이콘 숨기기 (부를 때만 나타나요. 계속 듣기가 켜져 있어야 해요)");
         hide.setChecked(prefs.getBoolean(AgentService.KEY_HIDE_BUBBLE, false));
         hide.setOnCheckedChangeListener((b, on) -> {
             prefs.edit().putBoolean(AgentService.KEY_HIDE_BUBBLE, on).apply();
@@ -152,20 +163,15 @@ public class MainActivity extends Activity {
         });
         root.addView(hide);
         commandBox = new EditText(this);
-        commandBox.setHint("예: 유튜브 열고 날씨 검색해 줘");
+        commandBox.setHint("글로 시작하기 (예: 유튜브 열고 날씨 검색해 줘)");
         root.addView(commandBox);
-        button(root, "🎤 말로 명령", v -> {
-            Intent i = new Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH);
-            i.putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM);
-            i.putExtra(RecognizerIntent.EXTRA_LANGUAGE, "ko-KR");
-            i.putExtra(RecognizerIntent.EXTRA_PROMPT, "무엇을 할까요?");
-            try {
-                startActivityForResult(i, REQ_SPEECH);
-            } catch (Exception e) {
-                Toast.makeText(this, "음성 인식을 쓸 수 없어요", Toast.LENGTH_SHORT).show();
+        button(root, "▶ 이 내용으로 대화 시작", v -> {
+            if (commandBox.getText().toString().trim().isEmpty()) {
+                Toast.makeText(this, "할 일을 적어 주세요", Toast.LENGTH_SHORT).show();
+                return;
             }
+            run(commandBox.getText().toString());
         });
-        button(root, "▶ 실행", v -> run(commandBox.getText().toString()));
 
         usage = label(root, "", 13, false);
 
@@ -310,8 +316,8 @@ public class MainActivity extends Activity {
 
     private void run(String command) {
         command = command.trim();
-        if (command.isEmpty()) {
-            Toast.makeText(this, "명령을 입력해 주세요", Toast.LENGTH_SHORT).show();
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            Toast.makeText(this, "마이크 권한을 먼저 허용해 주세요", Toast.LENGTH_LONG).show();
             return;
         }
         if (prefs.getString(KEY_API, "").isEmpty()) {
@@ -323,7 +329,7 @@ public class MainActivity extends Activity {
             Toast.makeText(this, "접근성 권한을 먼저 켜 주세요", Toast.LENGTH_LONG).show();
             return;
         }
-        svc.startTask(command);
+        svc.startSession(command.isEmpty() ? null : command);
         moveTaskToBack(true);
     }
 }

@@ -137,6 +137,14 @@ final class CursorOverlay {
         });
     }
 
+    /** Draws a ring around (x, y) for a few seconds with an optional label (Claude pointing something out). */
+    void highlight(float x, float y, float radius, String label) {
+        main.post(() -> {
+            main.removeCallbacks(fadeOut);
+            if (view != null) view.ring(x, y, radius > 0 ? radius : 0, label);
+        });
+    }
+
     /** Hides the pointer for a screenshot so Claude never sees it. */
     void setHidden(boolean hidden) {
         main.post(() -> { if (view != null) view.setVisibility(hidden ? View.INVISIBLE : View.VISIBLE); });
@@ -183,6 +191,12 @@ final class CursorOverlay {
         // Label bubble.
         private String label;
         private long labelUntil;
+
+        // Highlight ring.
+        private float ringX, ringY, ringR;
+        private String ringLabel;
+        private long ringUntil;
+        private final Paint ringPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
 
         CursorView(Context c) {
             super(c);
@@ -264,6 +278,15 @@ final class CursorOverlay {
             invalidate();
         }
 
+        void ring(float x, float y, float r, String text) {
+            ringX = x;
+            ringY = y;
+            ringR = r > 0 ? r : 48 * d;
+            ringLabel = text;
+            ringUntil = SystemClock.uptimeMillis() + 3500;
+            invalidate();
+        }
+
         void fadeOut() {
             if (shown) {
                 shown = false;
@@ -289,6 +312,29 @@ final class CursorOverlay {
         protected void onDraw(Canvas c) {
             long now = SystemClock.uptimeMillis();
             boolean animating = false;
+
+            // Highlight ring, drawn even when the pointer is hidden.
+            long ringLeft = ringUntil - now;
+            if (ringLeft > 0) {
+                getLocationOnScreen(loc);
+                float ra = Math.min(1f, ringLeft / 400f);
+                float pulse = 1f + 0.06f * (float) Math.sin(now / 160.0);
+                ringPaint.setStyle(Paint.Style.STROKE);
+                ringPaint.setStrokeWidth(4 * d);
+                ringPaint.setColor(0xFFD97757);
+                ringPaint.setAlpha((int) (240 * ra));
+                c.drawCircle(ringX - loc[0], ringY - loc[1], ringR * pulse, ringPaint);
+                if (ringLabel != null && !ringLabel.isEmpty()) {
+                    float tw = text.measureText(ringLabel), pad = 8 * d;
+                    float bx = ringX - loc[0] - tw / 2f - pad, by = ringY - loc[1] + ringR + 8 * d;
+                    rect.set(bx, by, bx + tw + 2 * pad, by + text.getTextSize() + 1.4f * pad);
+                    bubble.setAlpha((int) (230 * ra));
+                    c.drawRoundRect(rect, 10 * d, 10 * d, bubble);
+                    text.setAlpha((int) (255 * ra));
+                    c.drawText(ringLabel, bx + pad, rect.centerY() - (text.descent() + text.ascent()) / 2f, text);
+                }
+                postInvalidateOnAnimation();
+            }
 
             float fade = Math.min(1f, (now - fadeStart) / (shown ? 150f : 400f));
             float alpha = shown ? fade : 1f - fade;

@@ -89,16 +89,18 @@ public class Sim {
                 if (r != null) return "눌렀어요: '" + in.optString("label") + "'";
                 return found ? "눌렀어요 (화면 변화 없음: 빗나갔거나 반응이 없어요. 스크린샷을 보고 확인하세요)" : "'" + in.optString("label") + "' 요소를 못 찾았어요.";
             }
-            case "tap": case "long_press": {
+            case "tap": case "long_press": case "left_click": case "double_click": case "right_click": {
+                if (in.has("coordinate")) { in.put("x", in.getJSONArray("coordinate").getDouble(0)); in.put("y", in.getJSONArray("coordinate").getDouble(1)); }
                 String n = nearest(in.optDouble("x"), in.optDouble("y"));
                 if (n != null && tapLabel(n) != null) return "ok";
                 needImage = true;
                 return "ok (화면 변화 없음: 빗나갔거나 반응이 없어요. 스크린샷을 보고 확인하세요)";
             }
-            case "type_text":
+            case "type_text": case "type":
                 if (state != S.ROOM && state != S.SENT) return "입력칸을 찾지 못했어요. 입력칸을 먼저 tap 하세요.";
                 typed = in.optString("text"); return "입력함";
-            case "press_key":
+            case "press_key": case "phone_key": case "press_enter": case "key":
+                if (!in.has("key")) in.put("key", "press_enter".equals(name) || "Return".equalsIgnoreCase(in.optString("text")) ? "enter" : in.optString("text"));
                 if ("enter".equals(in.optString("key")) && (state == S.ROOM) && !typed.isEmpty()) { state = S.SENT; typed = ""; return "엔터 대신 '전송' 버튼을 눌렀어요"; }
                 if ("back".equals(in.optString("key"))) { state = state == S.ROOM ? S.LIST : S.HOME; return "ok"; }
                 return "ok";
@@ -106,7 +108,9 @@ public class Sim {
             case "wait": return "ok";
             case "say": return "ok";
             case "done": done = true; return "ok";
-            case "swipe": return "ok (화면 변화 없음)";
+            case "swipe": case "scroll": case "left_click_drag": return "ok (화면 변화 없음)";
+            case "screenshot": needImage = true; return "ok";
+            case "highlight": case "mouse_move": return "ok";
             case "open_url": return "열었음";
         }
         return "모르는 도구: " + name;
@@ -157,8 +161,9 @@ public class Sim {
         int trimAfter = args.length > 2 ? Integer.parseInt(args[2]) : 8;
         Field f = Agent.class.getDeclaredField("SYSTEM"); f.setAccessible(true);
         String system = (String) f.get(null);
-        Method tm = Agent.class.getDeclaredMethod("tools"); tm.setAccessible(true);
-        JSONArray tools = (JSONArray) tm.invoke(null);
+        Method tm = Agent.class.getDeclaredMethod("tools", boolean.class); tm.setAccessible(true);
+        boolean toolset = !"legacy".equals(System.getenv("CR_TOOLS"));
+        JSONArray tools = (JSONArray) tm.invoke(null, toolset);
         ClaudeClient client = new ClaudeClient(key, model);
         client.setStatusListener(s -> System.out.println("   [status] " + s));
         JSONArray messages = new JSONArray();
@@ -177,11 +182,16 @@ public class Sim {
             trim(messages, trimAfter, 2);
             JSONArray results = new JSONArray();
             final int st = step;
-            ClaudeClient.Result r = client.stream(system, tools, messages, (block, err) -> {
-                if (!"tool_use".equals(block.optString("type"))) return;
-                String res = err != null ? "실행 안 함: " + err : exec(block.getString("name"), block.getJSONObject("input"));
-                System.out.println("   step " + st + ": " + block.getString("name") + " " + block.getJSONObject("input") + " -> " + res + "   [state=" + state + "]");
-                results.put(new JSONObject().put("type", "tool_result").put("tool_use_id", block.getString("id")).put("content", res));
+            ClaudeClient.Result r = client.stream(system, tools, null, messages, new ClaudeClient.BlockListener() {
+                @Override public void onBlock(JSONObject block, String err) {
+                    if ("text".equals(block.optString("type"))) System.out.println("   💬 " + block.optString("text"));
+                    if (!"tool_use".equals(block.optString("type"))) return;
+                    String res = err != null ? "실행 안 함: " + err : exec(block.getString("name"), block.getJSONObject("input"));
+                    System.out.println("   step " + st + ": " + block.getString("name") + " " + block.getJSONObject("input") + " -> " + res + "   [state=" + state + "]");
+                    JSONObject tr = new JSONObject().put("type", "tool_result").put("tool_use_id", block.getString("id")).put("content", res);
+                    if (!block.optString("toolset_name").isEmpty()) tr.put("toolset_name", block.optString("toolset_name"));
+                    results.put(tr);
+                }
             });
             StringBuilder types = new StringBuilder();
             for (int i = 0; i < r.content.length(); i++) {
@@ -194,7 +204,7 @@ public class Sim {
             inTok += r.usage.optLong("input_tokens"); outTok += r.usage.optLong("output_tokens"); cacheRead += r.usage.optLong("cache_read_input_tokens");
             if (r.content.length() > 0) messages.put(new JSONObject().put("role", "assistant").put("content", r.content));
             pending = results;
-            if (results.length() == 0) { System.out.println("no tool call; text answer"); break; }
+            if (results.length() == 0) { done = true; System.out.println("turn finished (text answer)"); break; }
         }
         System.out.println("RESULT: done=" + done + " finalState=" + state + " input=" + inTok + " cacheRead=" + cacheRead + " output=" + outTok);
         System.out.println("---- RunLog ----\n" + RunLog.text());

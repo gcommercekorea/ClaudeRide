@@ -59,7 +59,6 @@ public class AgentService extends AccessibilityService {
     private AssistantOverlay overlay;
     private volatile String lastStatus = "";
     private TextToSpeech tts;
-    private SpeechRecognizer recognizer;
     private CursorOverlay cursor;
     private volatile Agent agent;
 
@@ -71,28 +70,27 @@ public class AgentService extends AccessibilityService {
         tts = new TextToSpeech(this, s -> {
             if (s == TextToSpeech.SUCCESS) tts.setLanguage(Locale.KOREAN);
         });
-        // Pause the always-on microphone while we talk, so we never hear ourselves as a command.
+        // Tell the microphone what we are saying, so our own voice is not taken as the user's.
         tts.setOnUtteranceProgressListener(new UtteranceProgressListener() {
-            @Override public void onStart(String id) { main.post(AgentService.this::pauseForSpeech); }
-            @Override public void onDone(String id) { main.postDelayed(AgentService.this::resumeAfterSpeech, 350); }
-            @Override public void onError(String id) { main.postDelayed(AgentService.this::resumeAfterSpeech, 350); }
+            @Override public void onStart(String id) { main.post(() -> onSpeechStart(id)); }
+            @Override public void onDone(String id) { main.postDelayed(AgentService.this::onSpeechEnd, 200); }
+            @Override public void onError(String id) { main.postDelayed(AgentService.this::onSpeechEnd, 200); }
             @Override public void onStop(String id, boolean interrupted) {
-                main.postDelayed(AgentService.this::resumeAfterSpeech, 350);
+                main.postDelayed(AgentService.this::onSpeechEnd, 200);
             }
         });
+        voice = new VoiceInput(this, main, voiceListener);
         RunLog.init(this);
         wm = (WindowManager) getSystemService(WINDOW_SERVICE);
         overlay = new AssistantOverlay(this, wm, main, overlayActions);
         overlay.attach(getSharedPreferences(MainActivity.PREFS, 0).getBoolean(KEY_HIDE_BUBBLE, false));
         cursor = new CursorOverlay(this, wm, main);
         Updater.check(this, false, info -> {
-            if (info != null && info.newer && agent == null)
-                setStatus("새 버전 " + info.versionName + "이 있어요 · Claude Ride 앱에서 업데이트하세요");
+            if (info != null && info.newer && !sessionActive)
+                notice("새 버전 " + info.versionName + "이 있어요 · Claude Ride 앱에서 업데이트하세요");
         });
         cursor.attach();
-        if (getSharedPreferences(MainActivity.PREFS, 0).getBoolean(KEY_LISTEN, true))
-            main.postDelayed(() -> setListening(true, null), 1500);
-        else updateMicUi();
+        main.postDelayed(this::applyPrefs, 1500);
     }
 
     private volatile long lastEvent;
@@ -145,107 +143,201 @@ public class AgentService extends AccessibilityService {
     @Override
     public void onDestroy() {
         instance = null;
-        listening = false;
-        stopTask();
-        if (main != null) main.removeCallbacks(restartListening);
-        if (recognizer != null) recognizer.destroy();
+        sessionActive = false;
+        Agent a = agent;
+        agent = null;
+        if (a != null) a.stop();
+        if (main != null) main.removeCallbacks(idleCheck);
+        if (voice != null) voice.destroy();
         if (tts != null) tts.shutdown();
         if (cursor != null) cursor.detach();
         if (overlay != null) overlay.detach();
         super.onDestroy();
     }
 
-    // ---------------------------------------------------------------- task control
+    // ---------------------------------------------------------------- session control
 
-    public void startTask(String command) {
-        stopTask();
-        RunLog.init(this);
-        Agent a = new Agent(this, command);
-        agent = a;
-        if (cursor != null) cursor.label("명령 받음");
-        if (overlay != null) overlay.setWorking(true);
-        new Thread(a, "ClaudeAgent").start();
+    static final String KEY_LISTEN = "always_listen";   // listen for "클로드" when no session is open
+    static final String KEY_WAKE = "wake_word";          // outside a session, act only when called by name
+    static final String KEY_BARGE_IN = "barge_in";       // talk over Claude to interrupt it
+    static final String KEY_HIDE_BUBBLE = "hide_bubble";
+    private static final long IDLE_END_MS = 3 * 60_000;  // a quiet session closes itself
+
+    /** Ways speech recognition may write "클로드". */
+    private static final String[] WAKE_WORDS = {"클로드", "클라우드", "글로드", "크로드", "클로두", "클로브", "크로브", "claude"};
+    private static final String[] STOP_WORDS = {"멈춰", "멈춤", "그만해", "그만", "정지", "스톱", "취소"};
+    private static final String[] END_WORDS = {"대화끝", "대화종료", "끝내자", "끝낼게", "그만하자", "수고했어", "됐어고마워", "이제됐어"};
+    private static final String[] MIC_OFF_WORDS = {"듣기꺼", "듣기종료", "듣기그만", "마이크꺼"};
+
+    private VoiceInput voice;
+    private volatile boolean sessionActive;
+    private long lastActivity;
+    private final java.util.Map<String, String> utterances = new java.util.concurrent.ConcurrentHashMap<>();
+
+    private SharedPreferences prefs() { return getSharedPreferences(MainActivity.PREFS, 0); }
+
+    boolean sessionActive() { return sessionActive; }
+
+    /** Starts a live voice session (from the icon, the tile, the widget, the app, or "클로드"). */
+    public void startSession(String firstUtterance) {
+        main.post(() -> {
+            if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+                notice("Claude Ride 앱에서 마이크 권한을 먼저 허용해 주세요");
+                return;
+            }
+            lastActivity = android.os.SystemClock.uptimeMillis();
+            if (!sessionActive) {
+                sessionActive = true;
+                RunLog.init(this);
+                overlay.showSessionBar();
+                overlay.setBarMode(AssistantOverlay.BAR_LISTENING);
+                overlay.setWorking(true);
+                Agent a = new Agent(this, null);
+                agent = a;
+                new Thread(a, "ClaudeSession").start();
+                main.removeCallbacks(idleCheck);
+                main.postDelayed(idleCheck, 30_000);
+                StartTile.refresh(this);
+            }
+            voice.setBargeIn(prefs().getBoolean(KEY_BARGE_IN, true));
+            voice.start();
+            if (firstUtterance != null && !firstUtterance.trim().isEmpty()) {
+                overlay.hideOrb();
+                overlay.setBarCaption(firstUtterance, true, 2500);
+                agent.submit(firstUtterance.trim());
+            } else {
+                overlay.showOrb("듣고 있어요…", 6000);
+            }
+        });
     }
+
+    /** Ends the session (stop button, "대화 끝", idle, or an error). */
+    public void endSession(String message) {
+        main.post(() -> {
+            if (!sessionActive) return;
+            sessionActive = false;
+            Agent a = agent;
+            agent = null;
+            if (a != null) a.stop();
+            if (tts != null) tts.stop();
+            overlay.hideOrb();
+            overlay.hideSessionBar();
+            overlay.setWorking(false);
+            if (cursor != null) cursor.fadeOutLater();
+            main.removeCallbacks(idleCheck);
+            if (!prefs().getBoolean(KEY_LISTEN, true)) voice.stop();
+            if (message != null) notice(message);
+            StartTile.refresh(this);
+        });
+    }
+
+    public void toggleSession() {
+        if (sessionActive) endSession("대화를 마쳤어요");
+        else startSession(null);
+    }
+
+    /** Old entry point (typed command in the app): opens a session with that request. */
+    public void startTask(String command) { startSession(command); }
 
     public void stopTask() {
         Agent a = agent;
-        agent = null;
-        if (a != null) {
-            a.stop();
-            if (cursor != null) cursor.fadeOutLater();
-        }
-        if (overlay != null) overlay.setWorking(false);
+        if (a != null && a.isBusy()) a.cancelTurn();
+        if (tts != null) tts.stop();
     }
 
-    void onAgentFinished(Agent a) {
-        if (agent == a) agent = null;
-        if (agent == null && cursor != null) cursor.fadeOutLater();
-        if (agent == null && overlay != null) overlay.setWorking(false);
+    private final Runnable idleCheck = new Runnable() {
+        @Override public void run() {
+            if (!sessionActive) return;
+            Agent a = agent;
+            boolean quiet = (a == null || !a.isBusy()) && (tts == null || !tts.isSpeaking());
+            if (quiet && android.os.SystemClock.uptimeMillis() - lastActivity > IDLE_END_MS)
+                endSession("한동안 말씀이 없어서 대화를 마쳤어요");
+            else main.postDelayed(this, 30_000);
+        }
+    };
+
+    // Called by the session agent (any thread).
+    void onTurnStarted() {
+        if (overlay != null) overlay.setBarMode(AssistantOverlay.BAR_THINKING);
+    }
+
+    void onTurnFinished() {
+        lastActivity = android.os.SystemClock.uptimeMillis();
+        if (overlay != null && (tts == null || !tts.isSpeaking())) overlay.setBarMode(AssistantOverlay.BAR_LISTENING);
+        if (cursor != null) cursor.fadeOutLater();
+    }
+
+    void thinking() {
+        if (overlay != null && (tts == null || !tts.isSpeaking())) overlay.setBarMode(AssistantOverlay.BAR_THINKING);
+    }
+
+    /** Claude says something: spoken aloud and shown under the bar. */
+    public void say(String text) {
+        if (text == null || text.trim().isEmpty()) return;
+        lastStatus = text;
+        if (overlay != null) {
+            if (overlay.barVisible()) overlay.setBarCaption(text, false, 6000);
+            else overlay.showOrb(text, 3500);
+        }
+        speak(text);
+    }
+
+    /** What Claude is doing right now (shown briefly under the bar, not spoken). */
+    public void status(String text) {
+        if (text == null || text.isEmpty()) return;
+        lastStatus = text;
+        if (overlay != null && overlay.barVisible() && (tts == null || !tts.isSpeaking()))
+            overlay.setBarCaption(text, false, 2500);
     }
 
     // ---------------------------------------------------------------- on-screen presence
-
-    static final String KEY_HIDE_BUBBLE = "hide_bubble";
 
     private int dp(float v) {
         return (int) TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v, getResources().getDisplayMetrics());
     }
 
     private final AssistantOverlay.Actions overlayActions = new AssistantOverlay.Actions() {
-        @Override public void onBubbleTap() {
-            if (agent != null) {
-                stopTask();
-                if (tts != null) tts.stop();
-                notice("멈췄어요");
-            } else {
-                callClaude();
-            }
-        }
+        @Override public void onBubbleTap() { toggleSession(); }
 
         @Override public void onBubbleLongPress() {
-            if (listening) setListening(false, "듣기를 껐어요 · 아이콘을 길게 누르면 다시 켜져요");
-            else setListening(true, "듣기를 켰어요 · \"클로드\"라고 불러 주세요");
+            boolean on = !prefs().getBoolean(KEY_LISTEN, true);
+            prefs().edit().putBoolean(KEY_LISTEN, on).apply();
+            applyPrefs();
+            notice(on ? "\"클로드\"라고 부르면 대답할게요" : "부르기 듣기를 껐어요 · 아이콘을 누르면 대화할 수 있어요");
         }
 
         @Override public void onOrbTap() {
-            if (agent != null) {
-                stopTask();
-                if (tts != null) tts.stop();
-                notice("멈췄어요");
+            if (sessionActive) {
+                Agent a = agent;
+                if (a != null && a.isBusy()) stopTask();
+                else overlay.hideOrb();
             } else {
-                wakeUntil = 0;
                 overlay.hideOrb();
             }
         }
+
+        @Override public void onStopTap() { endSession("대화를 마쳤어요"); }
     };
 
-    /** Called by the icon tap: show the orb and take the next phrase as the command (no wake word needed). */
-    private void callClaude() {
-        if (!listening) {
-            setListening(true, null);
-            if (!listening) return; // no permission etc.; a notice was shown
-        }
-        if (tts != null && tts.isSpeaking()) tts.stop();
-        wakeUntil = android.os.SystemClock.uptimeMillis() + WAKE_WINDOW_MS;
-        overlay.showOrb("듣고 있어요…", WAKE_WINDOW_MS);
-    }
-
-    /** Applies settings changed in the app (icon hidden or not, listening on/off). */
+    /** Applies settings changed in the app. */
     void applyPrefs() {
         if (main == null) return;
         main.post(() -> {
-            SharedPreferences p = getSharedPreferences(MainActivity.PREFS, 0);
+            SharedPreferences p = prefs();
             if (overlay != null) overlay.setBubbleHidden(p.getBoolean(KEY_HIDE_BUBBLE, false));
-            boolean want = p.getBoolean(KEY_LISTEN, true);
-            if (want != listening) setListening(want, null);
+            voice.setBargeIn(p.getBoolean(KEY_BARGE_IN, true));
+            boolean listen = p.getBoolean(KEY_LISTEN, true);
+            if (listen || sessionActive) {
+                if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) voice.start();
+            } else {
+                voice.stop();
+            }
+            if (overlay != null) overlay.setListening(listen);
         });
     }
 
-    /** Progress text: shown under the orb only while the orb is visible (no permanent text on screen). */
-    public void setStatus(String text) {
-        lastStatus = text;
-        if (overlay != null) overlay.setCaption(text);
-    }
+    /** Legacy name kept for the update notice. */
+    public void setStatus(String text) { status(text); }
 
     /** A short message the user should see: the orb appears with it for a few seconds. */
     public void notice(String text) {
@@ -254,184 +346,29 @@ public class AgentService extends AccessibilityService {
     }
 
     public void speak(String text) {
-        if (tts != null && text != null && !text.isEmpty()) {
-            main.post(this::pauseForSpeech); // stop listening before the first word comes out
-            tts.speak(text, TextToSpeech.QUEUE_ADD, null, "c" + System.nanoTime());
-        }
+        if (tts == null || text == null || text.isEmpty()) return;
+        String id = "c" + System.nanoTime();
+        utterances.put(id, text);
+        tts.speak(text, TextToSpeech.QUEUE_ADD, null, id);
     }
 
-    // ---------------------------------------------------------------- voice input (always-on)
-
-    static final String KEY_LISTEN = "always_listen";
-    static final String KEY_WAKE = "wake_word";
-    /** Ways speech recognition may write "클로드". */
-    private static final String[] WAKE_WORDS = {"클로드", "클라우드", "글로드", "크로드", "클로두", "클로브", "크로브", "claude"};
-    private static final String[] STOP_WORDS = {"멈춰", "멈춤", "그만", "정지", "스톱", "취소"};
-    private static final String[] MIC_OFF_WORDS = {"듣기꺼", "듣기종료", "듣기그만", "마이크꺼"};
-    private static final long WAKE_WINDOW_MS = 8000;
-
-    // All of these are touched on the main thread only.
-    private boolean listening;        // always-on mode, until the user turns it off
-    private boolean recognizerActive;
-    private boolean ttsSpeaking;
-    private int errorStreak;
-    private long listenStartedAt;
-    private long wakeUntil;           // after hearing only "클로드", the next phrase is the command
-    private final Runnable restartListening = this::listenNow;
-
-    private boolean wakeWordOn() {
-        return getSharedPreferences(MainActivity.PREFS, 0).getBoolean(KEY_WAKE, true);
+    private void onSpeechStart(String id) {
+        String text = utterances.remove(id);
+        if (voice != null) voice.setSpeaking(text == null ? "…" : text);
+        if (overlay != null) overlay.setBarMode(AssistantOverlay.BAR_SPEAKING);
     }
 
-    /** Turns always-on listening on or off (the 🎤 button). Main thread. */
-    private void setListening(boolean on, String offMessage) {
-        if (on) {
-            if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
-                notice("Claude Ride 앱에서 마이크 권한을 먼저 허용해 주세요");
-                updateMicUi();
-                return;
-            }
-            if (!SpeechRecognizer.isRecognitionAvailable(this)) {
-                notice("이 폰에서 음성 인식을 쓸 수 없어요");
-                updateMicUi();
-                return;
-            }
-        }
-        listening = on;
-        getSharedPreferences(MainActivity.PREFS, 0).edit().putBoolean(KEY_LISTEN, on).apply();
-        main.removeCallbacks(restartListening);
-        if (on) {
-            errorStreak = 0;
-            wakeUntil = 0;
-            if (offMessage != null) notice(offMessage);
-            listenNow();
-        } else {
-            if (recognizer != null) recognizer.cancel();
-            recognizerActive = false;
-            wakeUntil = 0;
-            if (overlay != null) overlay.hideOrb();
-            if (offMessage != null) notice(offMessage);
-        }
-        updateMicUi();
+    private void onSpeechEnd() {
+        if (tts != null && tts.isSpeaking()) return;
+        if (voice != null) voice.setSpeaking(null);
+        Agent a = agent;
+        if (overlay != null) overlay.setBarMode(a != null && a.isBusy()
+                ? AssistantOverlay.BAR_THINKING : AssistantOverlay.BAR_LISTENING);
     }
 
-    private void updateMicUi() {
-        if (overlay != null) overlay.setListening(listening);
-    }
+    // ---------------------------------------------------------------- hearing
 
-    private void scheduleListen(long delayMs) {
-        main.removeCallbacks(restartListening);
-        if (listening) main.postDelayed(restartListening, delayMs);
-    }
-
-    private void resetRecognizer() {
-        if (recognizer != null) {
-            try { recognizer.destroy(); } catch (Exception ignored) { }
-            recognizer = null;
-        }
-        recognizerActive = false;
-    }
-
-    private void listenNow() {
-        if (!listening || ttsSpeaking || recognizerActive) return;
-        if (recognizer == null) {
-            recognizer = SpeechRecognizer.createSpeechRecognizer(this);
-            recognizer.setRecognitionListener(recognitionListener);
-        }
-        Intent i = new Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH);
-        i.putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM);
-        i.putExtra(RecognizerIntent.EXTRA_LANGUAGE, "ko-KR");
-        i.putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true);
-        try {
-            recognizer.startListening(i);
-            recognizerActive = true;
-            listenStartedAt = android.os.SystemClock.uptimeMillis();
-        } catch (Exception e) {
-            resetRecognizer();
-            scheduleListen(1000);
-        }
-    }
-
-    /** Called when our own voice starts: stop the microphone so we don't hear ourselves. */
-    private void pauseForSpeech() {
-        ttsSpeaking = true;
-        main.removeCallbacks(restartListening);
-        if (recognizerActive && recognizer != null) {
-            recognizer.cancel();
-            recognizerActive = false;
-        }
-        // Safety net in case the speech engine never reports that it finished.
-        main.postDelayed(this::resumeAfterSpeech, 15000);
-    }
-
-    private void resumeAfterSpeech() {
-        if (tts != null && tts.isSpeaking()) return; // more speech queued; its onDone will call again
-        if (!ttsSpeaking) return;
-        ttsSpeaking = false;
-        scheduleListen(50);
-    }
-
-    private final RecognitionListener recognitionListener = new RecognitionListener() {
-        @Override public void onReadyForSpeech(Bundle b) { }
-        @Override public void onBeginningOfSpeech() { }
-        @Override public void onRmsChanged(float v) { if (overlay != null) overlay.setLevel(v); }
-        @Override public void onBufferReceived(byte[] b) { }
-        @Override public void onEndOfSpeech() { }
-        @Override public void onEvent(int t, Bundle b) { }
-
-        @Override public void onPartialResults(Bundle b) {
-            if (agent != null || overlay == null) return;
-            ArrayList<String> r = b.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION);
-            if (r == null || r.isEmpty() || r.get(0).trim().isEmpty()) return;
-            String p = r.get(0).trim();
-            if (!wakeWordOn()) {
-                overlay.showOrb(p, WAKE_WINDOW_MS);
-                return;
-            }
-            String after = afterWakeWord(p);
-            if (after != null) {
-                // "클로드" heard: show the orb right away, while the user is still talking.
-                overlay.showOrb(after.isEmpty() ? "듣고 있어요…" : after, WAKE_WINDOW_MS);
-            } else if (android.os.SystemClock.uptimeMillis() < wakeUntil) {
-                overlay.setCaption(p);
-            }
-        }
-
-        @Override public void onResults(Bundle b) {
-            recognizerActive = false;
-            errorStreak = 0;
-            ArrayList<String> r = b.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION);
-            if (listening && r != null && !r.isEmpty() && !r.get(0).trim().isEmpty()) heard(r.get(0).trim());
-            scheduleListen(100);
-        }
-
-        @Override public void onError(int error) {
-            recognizerActive = false;
-            if (!listening) return;
-            long ranFor = android.os.SystemClock.uptimeMillis() - listenStartedAt;
-            switch (error) {
-                case SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS:
-                    setListening(false, "마이크 권한이 없어서 듣기를 껐어요");
-                    return;
-                case SpeechRecognizer.ERROR_NO_MATCH:
-                case SpeechRecognizer.ERROR_SPEECH_TIMEOUT:
-                    if (ranFor > 400) { // normal silence: listen again right away
-                        errorStreak = 0;
-                        scheduleListen(80);
-                        return;
-                    }
-                    break; // failing instantly: back off below so we don't spin
-                case SpeechRecognizer.ERROR_RECOGNIZER_BUSY:
-                case SpeechRecognizer.ERROR_CLIENT:
-                    resetRecognizer();
-                    break;
-                default:
-                    break;
-            }
-            errorStreak++;
-            scheduleListen(Math.min(5000, 400L * errorStreak));
-        }
-    };
+    private boolean wakeWordOn() { return prefs().getBoolean(KEY_WAKE, true); }
 
     private static boolean containsAny(String normalized, String[] words) {
         for (String w : words) if (normalized.contains(w)) return true;
@@ -452,61 +389,94 @@ public class AgentService extends AccessibilityService {
         return null;
     }
 
-    /** Decides what to do with a phrase heard in always-on mode. Main thread. */
-    private void heard(String text) {
-        String n = norm(text);
-        if (containsAny(n, MIC_OFF_WORDS)) {
-            setListening(false, "듣기를 껐어요 · 아이콘을 길게 누르면 다시 켜져요");
-            speak("듣기를 껐어요");
-            return;
-        }
-        if (agent != null) {
-            // While working, only listen for "stop": anything else may be the phone's own sound.
-            if (containsAny(n, STOP_WORDS)) {
-                stopTask();
-                if (tts != null) tts.stop();
-                notice("멈췄어요");
+    private final VoiceInput.Listener voiceListener = new VoiceInput.Listener() {
+        @Override public void onPartial(String text) {
+            if (sessionActive) {
+                lastActivity = android.os.SystemClock.uptimeMillis();
+                if (overlay.orbVisible()) overlay.showOrb(text, 6000);
+                else overlay.setBarCaption(text, true, 4000);
+            } else if (!wakeWordOn() || afterWakeWord(text) != null) {
+                String after = wakeWordOn() ? afterWakeWord(text) : text;
+                overlay.showOrb(after == null || after.isEmpty() ? "듣고 있어요…" : after, 6000);
             }
+        }
+
+        @Override public void onUtterance(String text) { heard(text); }
+
+        @Override public void onLevel(float rmsDb) {
+            if (overlay == null) return;
+            overlay.setLevel(rmsDb);
+            overlay.setBarLevel(rmsDb);
+        }
+
+        @Override public void onBargeIn() {
+            // The user talks over Claude: stop speaking and listen.
+            if (tts != null && tts.isSpeaking()) tts.stop();
+        }
+
+        @Override public void onFatal(String message) {
+            notice(message);
+            if (overlay != null) overlay.setListening(false);
+        }
+    };
+
+    /** A complete phrase the user said. Main thread. */
+    private void heard(String text) {
+        String n = VoiceInput.norm(text);
+        if (n.isEmpty()) return;
+        lastActivity = android.os.SystemClock.uptimeMillis();
+        if (containsAny(n, MIC_OFF_WORDS)) {
+            prefs().edit().putBoolean(KEY_LISTEN, false).apply();
+            endSession(null);
+            voice.stop();
+            notice("듣기를 껐어요 · 아이콘을 누르면 다시 대화할 수 있어요");
             return;
         }
-        String command = text;
-        if (wakeWordOn()) {
-            long now = android.os.SystemClock.uptimeMillis();
+        if (!sessionActive) {
+            if (!wakeWordOn()) {
+                startSession(text);
+                return;
+            }
             String after = afterWakeWord(text);
             if (after == null) {
-                if (now > wakeUntil) {
-                    if (overlay != null && overlay.orbVisible()) overlay.hideOrb();
-                    return; // not addressed to Claude
-                }
-            } else if (after.isEmpty()) {
-                // Only "클로드": keep the orb up and take the next phrase as the command.
-                wakeUntil = now + WAKE_WINDOW_MS;
-                if (overlay != null) overlay.showOrb("듣고 있어요…", WAKE_WINDOW_MS);
-                return;
-            } else {
-                command = after;
+                if (overlay.orbVisible()) overlay.hideOrb();
+                return; // not addressed to Claude
             }
-            wakeUntil = 0;
-        }
-        String c = norm(command);
-        if (c.length() < 2) return;
-        if (containsAny(c, STOP_WORDS) && c.length() <= 4) { // "그만" with nothing running
-            if (overlay != null) overlay.hideOrb();
+            startSession(after.isEmpty() ? null : after);
             return;
         }
-        if (overlay != null) overlay.showOrb("“" + command + "”", 1400);
-        startTask(command);
+        Agent a = agent;
+        boolean busy = a != null && a.isBusy();
+        if (n.length() <= 6 && containsAny(n, STOP_WORDS)) {
+            stopTask();
+            overlay.setBarCaption("멈췄어요", false, 2000);
+            return;
+        }
+        if (!busy && containsAny(n, END_WORDS)) {
+            say("네, 대화를 마칠게요.");
+            main.postDelayed(() -> endSession(null), 1500);
+            return;
+        }
+        overlay.hideOrb();
+        overlay.setBarCaption(text, true, 3000);
+        if (a != null) a.submit(text);
     }
 
     // ---------------------------------------------------------------- eyes
 
-    /** Takes a screenshot (hides the floating panel while capturing). Runs on a worker thread. */
+    private volatile long lastShotAt;
+
+    /** Takes a screenshot (hides this app's overlays while capturing). Runs on a worker thread. */
     public Bitmap capture() throws Exception {
         if (overlay != null) overlay.setHiddenForCapture(true);
         if (cursor != null) cursor.setHidden(true);
-        Thread.sleep(60);
+        Thread.sleep(34); // two frames for the hidden overlays to leave the screen
         try {
-            for (int attempt = 0; attempt < 3; attempt++) {
+            for (int attempt = 0; attempt < 4; attempt++) {
+                // Android allows one accessibility screenshot per ~333 ms: wait exactly as long as needed.
+                long since = android.os.SystemClock.uptimeMillis() - lastShotAt;
+                if (since < 340) Thread.sleep(340 - since);
+                final int[] failure = {0};
                 CountDownLatch done = new CountDownLatch(1);
                 AtomicReference<Bitmap> out = new AtomicReference<>();
                 takeScreenshot(Display.DEFAULT_DISPLAY, getMainExecutor(), new TakeScreenshotCallback() {
@@ -520,11 +490,12 @@ public class AgentService extends AccessibilityService {
                         } catch (Exception ignored) { }
                         done.countDown();
                     }
-                    @Override public void onFailure(int code) { done.countDown(); }
+                    @Override public void onFailure(int code) { failure[0] = code; done.countDown(); }
                 });
                 done.await(5, TimeUnit.SECONDS);
+                lastShotAt = android.os.SystemClock.uptimeMillis();
                 if (out.get() != null) return out.get();
-                Thread.sleep(500);
+                if (failure[0] != ERROR_TAKE_SCREENSHOT_INTERVAL_TIME_SHORT) Thread.sleep(200);
             }
             throw new Exception("화면을 캡처하지 못했어요");
         } finally {
@@ -663,7 +634,8 @@ public class AgentService extends AccessibilityService {
         return null;
     }
 
-    public String typeText(String text) throws InterruptedException {
+    /** Types into the focused field. append=true adds at the end (keyboard-like), false replaces the content. */
+    public String typeText(String text, boolean append) throws InterruptedException {
         AccessibilityNodeInfo f = focusedInput();
         String how = "";
         if (f == null) {
@@ -677,6 +649,10 @@ public class AgentService extends AccessibilityService {
             how = " (선택된 입력칸이 없어서 화면의 입력칸을 직접 골랐어요)";
         }
         pointAtInput(f, "입력: " + shorten(text, 20));
+        if (append) {
+            CharSequence cur = f.getText();
+            if (cur != null && cur.length() > 0 && !f.isShowingHintText()) text = cur + text;
+        }
         Bundle args = new Bundle();
         args.putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text);
         boolean ok = f.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args);
@@ -825,6 +801,57 @@ public class AgentService extends AccessibilityService {
             if (tap(b.exactCenterX(), b.exactCenterY(), false)) return labelOf(n);
         }
         return null;
+    }
+
+    /** Moves the on-screen pointer without touching. */
+    public void pointAt(float x, float y) throws InterruptedException {
+        pointTo(x, y, "");
+    }
+
+    /** Circles something on the screen for a few seconds, to show the user. */
+    public void highlight(float x, float y, float radius, String label) {
+        if (cursor != null) cursor.highlight(x, y, radius, label);
+    }
+
+    /** Keyboard keys from the computer-use toolset, mapped to what a phone can do. */
+    public String computerKey(String key, int repeat) throws InterruptedException {
+        String k = key == null ? "" : key.trim().toLowerCase(Locale.ROOT).replace(" ", "");
+        switch (k) {
+            case "return": case "enter": case "kp_enter":
+                return pressKey("enter");
+            case "escape": case "esc": case "alt+left": case "browser_back":
+                return pressKey("back");
+            case "super": case "meta": case "win":
+                return pressKey("home");
+            case "backspace": case "delete": {
+                AccessibilityNodeInfo f = focusedInput();
+                if (f == null) return "선택된 입력칸이 없어요. 입력칸을 먼저 누르세요.";
+                CharSequence cur = f.isShowingHintText() ? "" : f.getText();
+                String t = cur == null ? "" : cur.toString();
+                t = t.substring(0, Math.max(0, t.length() - repeat));
+                Bundle args = new Bundle();
+                args.putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, t);
+                return f.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args) ? "ok" : "지우기 실패";
+            }
+            case "ctrl+a": {
+                AccessibilityNodeInfo f = focusedInput();
+                if (f == null) return "선택된 입력칸이 없어요";
+                CharSequence cur = f.getText();
+                Bundle sel = new Bundle();
+                sel.putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_START_INT, 0);
+                sel.putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_END_INT, cur == null ? 0 : cur.length());
+                return f.performAction(AccessibilityNodeInfo.ACTION_SET_SELECTION, sel) ? "ok" : "전체 선택 실패";
+            }
+            case "ctrl+c": case "ctrl+x": case "ctrl+v": {
+                AccessibilityNodeInfo f = findFocus(AccessibilityNodeInfo.FOCUS_INPUT);
+                if (f == null) return "선택된 입력칸이 없어요";
+                int action = k.endsWith("c") ? AccessibilityNodeInfo.ACTION_COPY
+                        : k.endsWith("x") ? AccessibilityNodeInfo.ACTION_CUT : AccessibilityNodeInfo.ACTION_PASTE;
+                return f.performAction(action) ? "ok" : "실패";
+            }
+            default:
+                return "지원하지 않는 키예요 (" + key + "). 폰에서는 phone_key(back/home), scroll, 화면 버튼 누르기를 쓰세요.";
+        }
     }
 
     public String pressKey(String key) throws InterruptedException {
