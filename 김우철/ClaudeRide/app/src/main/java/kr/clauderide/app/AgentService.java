@@ -309,7 +309,9 @@ public class AgentService extends AccessibilityService {
             try {
                 String url = GitHubReporter.post(this, title, body);
                 RunLog.add("📝 개선 요청 저장: " + url);
-                return "개선 요청을 GitHub에 저장했어요. 매일 저녁 20:13 KST에 반영돼서 업데이트로 나와요. (사용자에게 그렇게 말해 주세요)";
+                watchForUpdate();
+                return "개선 요청을 GitHub에 저장했고, 지금 바로 자동 반영이 시작됐어요. 보통 5~10분 뒤 새 버전이 나오고, "
+                        + "나오면 앱이 알려 줘요. (사용자에게 그렇게 짧게 말해 주세요)";
             } catch (Exception e) {
                 RunLog.add("📝 개선 요청 직접 저장 실패 → 브라우저로: " + e.getMessage());
             }
@@ -325,6 +327,21 @@ public class AgentService extends AccessibilityService {
             return "개선 요청 화면을 열지 못했어요: " + e.getMessage();
         }
     }
+
+    /** After an improvement request: check a few times for the new version and tell the user when it is out. */
+    private void watchForUpdate() {
+        for (long min : new long[]{6, 10, 15, 25}) {
+            main.postDelayed(() -> Updater.check(this, true, info -> {
+                if (info != null && info.newer && !announcedVersion.equals(info.versionName)) {
+                    announcedVersion = info.versionName;
+                    notice("새 버전 " + info.versionName + "이 나왔어요 · Claude Ride 앱 ⑥ 업데이트에서 받으세요");
+                    if (sessionActive) say("요청하신 내용이 반영된 새 버전이 나왔어요. 앱의 업데이트에서 받으시면 돼요.");
+                }
+            }), min * 60_000L);
+        }
+    }
+
+    private String announcedVersion = "";
 
     private static String enc(String s) throws Exception {
         return java.net.URLEncoder.encode(s, "UTF-8").replace("+", "%20");
