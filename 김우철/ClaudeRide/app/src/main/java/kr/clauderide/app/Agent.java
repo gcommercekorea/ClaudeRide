@@ -257,6 +257,7 @@ public class Agent implements Runnable {
         boolean usedTool, batchFailed, userTalked;
         final StringBuilder spoken = new StringBuilder();
         final StringBuilder sentence = new StringBuilder();
+        final StringBuilder dropped = new StringBuilder(); // English sentences that were not spoken
     }
 
     private static final Pattern SENTENCE_END = Pattern.compile("[.!?。？！…]\\s|[.!?。？！…]$|\\n");
@@ -311,6 +312,23 @@ public class Agent implements Runnable {
             if (!st.usedTool) {
                 if (st.spoken.length() == 0 && "max_tokens".equals(resp.stopReason))
                     RunLog.error("응답이 길이 제한에 걸림");
+                if (st.spoken.length() == 0 && st.dropped.length() > 0 && !stopped) {
+                    // The answer came out in English only: ask for the same answer in one Korean sentence.
+                    messages.put(new JSONObject().put("role", "user").put("content", new JSONArray().put(text(
+                            "(방금 답을 영어로 했어요. 사용자에게는 한국어로만 말해야 해요. 같은 내용을 한국어 한 문장으로만 "
+                                    + "다시 말해 주세요. 도구는 쓰지 마세요.)"))));
+                    Step again = new Step();
+                    ClaudeClient.Result r2 = client.stream(system, toolset, legacy, messages, new ClaudeClient.BlockListener() {
+                        @Override public void onBlock(JSONObject block, String err) { }
+                        @Override public void onTextDelta(String delta) { speakAsItStreams(again, delta); }
+                    });
+                    flushSpeech(again);
+                    if (r2.content.length() > 0)
+                        messages.put(new JSONObject().put("role", "assistant").put("content", r2.content));
+                    else messages.remove(messages.length() - 1);
+                    if (again.spoken.length() == 0) svc.say("끝났어요.");
+                    st.spoken.append(again.spoken);
+                }
                 RunLog.add("💬 " + st.spoken.toString().trim());
                 transcript.add("비서: " + st.spoken.toString().trim());
                 return new JSONArray(); // turn finished: Claude answered
@@ -364,20 +382,36 @@ public class Agent implements Runnable {
         if (end > 0) {
             String s = st.sentence.substring(0, end).trim();
             st.sentence.delete(0, end);
-            if (!s.isEmpty()) {
-                st.spoken.append(s).append(' ');
-                svc.say(s);
-            }
+            if (!s.isEmpty()) speakKorean(st, s);
         }
     }
 
     private void flushSpeech(Step st) {
         String s = st.sentence.toString().trim();
         st.sentence.setLength(0);
-        if (!s.isEmpty()) {
-            st.spoken.append(s);
-            svc.say(s);
+        if (!s.isEmpty()) speakKorean(st, s);
+    }
+
+    /** Speaks a sentence only if it is Korean; English sentences are held back (the user wants Korean only). */
+    private void speakKorean(Step st, String s) {
+        if (isEnglish(s)) {
+            st.dropped.append(s).append(' ');
+            RunLog.add("🔤 영어 문장이라 말하지 않음: " + s);
+            return;
         }
+        st.spoken.append(s).append(' ');
+        svc.say(s);
+    }
+
+    /** True for text with Latin words but no Hangul (app names inside Korean sentences are fine). */
+    static boolean isEnglish(String s) {
+        int hangul = 0, latin = 0;
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if (c >= 0xAC00 && c <= 0xD7A3 || c >= 0x3131 && c <= 0x318E) hangul++;
+            else if (c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z') latin++;
+        }
+        return hangul == 0 && latin >= 3;
     }
 
     // ------------------------------------------------------------------------------------ tools
