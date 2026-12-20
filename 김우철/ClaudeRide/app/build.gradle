@@ -44,8 +44,24 @@ android {
         }
     }
 
+    testOptions {
+        unitTests {
+            includeAndroidResources = true
+            all {
+                it.systemProperty 'robolectric.logging.enabled', 'true'
+                it.systemProperty 'robolectric.dependency.repo.url', 'https://repo1.maven.org/maven2'
+            }
+        }
+    }
+
     compileOptions {
         sourceCompatibility JavaVersion.VERSION_17
         targetCompatibility JavaVersion.VERSION_17
     }
+}
+
+dependencies {
+    // Start-up smoke tests on the JVM (Robolectric): catch crashes before a release reaches the phone.
+    testImplementation 'junit:junit:4.13.2'
+    testImplementation 'org.robolectric:robolectric:4.14.1'
 }
