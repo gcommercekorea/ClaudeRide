@@ -197,8 +197,7 @@ public class AgentService extends AccessibilityService {
                 RunLog.init(this);
                 // Claude's taps would make the phone's touch sound ("틱틱") every time: silence system sounds
                 // for the whole conversation, restored when it ends.
-                if (prefs().getBoolean(KEY_MUTE_TICKS, true))
-                    SoundMuter.mute(this, android.media.AudioManager.STREAM_SYSTEM, "session");
+                if (prefs().getBoolean(KEY_MUTE_TICKS, true)) muteSessionSounds();
                 overlay.showSessionBar();
                 overlay.setBarMode(AssistantOverlay.BAR_LISTENING);
                 overlay.setWorking(true);
@@ -395,6 +394,16 @@ public class AgentService extends AccessibilityService {
         @Override public void onStopTap() { endSession("대화를 마쳤어요"); }
     };
 
+    /**
+     * Silences the "틱틱" for the whole conversation: touch sounds (system stream) and the recognizer's
+     * start/end sounds, which replay every few seconds while the user is quiet (Claude thinking or working).
+     * Those used to be muted only around each recognizer start, so the end sound still ticked.
+     */
+    private void muteSessionSounds() {
+        SoundMuter.mute(this, android.media.AudioManager.STREAM_SYSTEM, "session");
+        SoundMuter.mute(this, android.media.AudioManager.STREAM_NOTIFICATION, "session");
+    }
+
     /** Applies settings changed in the app. */
     void applyPrefs() {
         if (main == null) return;
@@ -404,7 +413,7 @@ public class AgentService extends AccessibilityService {
             voice.setBargeIn(p.getBoolean(KEY_BARGE_IN, true));
             voice.setMuteBeep(p.getBoolean(KEY_MUTE_BEEP, true));
             if (sessionActive) {
-                if (p.getBoolean(KEY_MUTE_TICKS, true)) SoundMuter.mute(this, android.media.AudioManager.STREAM_SYSTEM, "session");
+                if (p.getBoolean(KEY_MUTE_TICKS, true)) muteSessionSounds();
                 else SoundMuter.release(this, "session");
             }
             boolean listen = p.getBoolean(KEY_LISTEN, true);

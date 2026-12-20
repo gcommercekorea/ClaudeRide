@@ -383,7 +383,7 @@ public class MainActivity extends Activity {
                     prefs.edit().putBoolean(AgentService.KEY_MUTE_BEEP, on).apply();
                     applyServicePrefs();
                 });
-        toggle(options, "작업 중 '틱틱' 효과음 끄기", "Claude가 화면을 누를 때 나는 터치음 등 시스템 효과음을 대화 동안 꺼요 (끝나면 원래대로)",
+        toggle(options, "작업 중 '틱틱' 효과음 끄기", "기본으로 꺼져 있어요. 대화 동안 터치음·음성 인식 효과음·알림음을 꺼요 (끝나면 원래대로). 소리를 듣고 싶으면 이 스위치를 끄세요",
                 prefs.getBoolean(AgentService.KEY_MUTE_TICKS, true), (b, on) -> {
                     prefs.edit().putBoolean(AgentService.KEY_MUTE_TICKS, on).apply();
                     applyServicePrefs();

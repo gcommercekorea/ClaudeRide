@@ -30,8 +30,11 @@ final class SoundMuter {
                 if (am.isStreamMute(stream)) return; // muted by the user: leave it alone
                 am.adjustStreamVolume(stream, AudioManager.ADJUST_MUTE, 0);
             } catch (Exception e) {
+                if ("session".equals(owner)) RunLog.add("효과음 끄기 실패 (stream " + stream + "): " + e);
                 return; // some phones refuse (Do Not Disturb rules)
             }
+            if ("session".equals(owner) && !am.isStreamMute(stream))
+                RunLog.add("효과음 끄기가 적용되지 않음 (stream " + stream + ")");
             s = new HashSet<>();
             owners.put(stream, s);
             remember(ctx);
