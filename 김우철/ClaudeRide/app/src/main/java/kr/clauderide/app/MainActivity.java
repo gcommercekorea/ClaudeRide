@@ -271,12 +271,6 @@ public class MainActivity extends Activity {
         super.onCreate(saved);
         prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
         RunLog.init(this);
-        getWindow().setStatusBarColor(BG);
-        getWindow().setNavigationBarColor(BG);
-        WindowInsetsController wic = getWindow().getInsetsController();
-        if (wic != null) wic.setSystemBarsAppearance(
-                WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS | WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS,
-                WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS | WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS);
 
         ScrollView scroll = new ScrollView(this);
         scroll.setFitsSystemWindows(true);
@@ -453,6 +447,16 @@ public class MainActivity extends Activity {
         root.addView(foot, wide(18));
 
         setContentView(scroll);
+        // Light status bar icons on the cream background. Only after setContentView: before it the window has no
+        // decor view yet and getInsetsController() crashes (this crashed v0.5.107–0.5.113 on start).
+        try {
+            getWindow().setStatusBarColor(BG);
+            getWindow().setNavigationBarColor(BG);
+            WindowInsetsController wic = getWindow().getDecorView().getWindowInsetsController();
+            if (wic != null) wic.setSystemBarsAppearance(
+                    WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS | WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS,
+                    WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS | WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS);
+        } catch (Exception ignored) { }
         handleIntent(getIntent());
     }
 

@@ -18,7 +18,12 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  smoke:
+    # 앱이 켜지자마자 죽는 버전은 배포하지 않습니다.
+    uses: ./.github/workflows/smoke-test.yml
+
   build:
+    needs: smoke
     runs-on: ubuntu-latest
     env:
       LC_ALL: C.UTF-8   # 폴더 이름(김우철)이 한글이라 UTF-8로 고정
