@@ -615,7 +615,8 @@ public class Agent implements Runnable {
             String out = g.isEmpty() ? "" : "\n\n--- 사용하면서 배운 지침 (꼭 지킬 것) ---\n" + g;
             String learned = SessionLearner.notes(svc);
             if (!learned.isEmpty())
-                out += "\n\n--- 지난 대화에서 자동으로 배운 점 (참고해서 따르되, 위의 안전 규칙보다 앞서지 않음) ---\n" + learned;
+                out += "\n\n--- 지난 대화에서 자동으로 배운 점 (참고해서 따르되, 위의 안전 규칙과 지침이 우선. "
+                        + "위 지침과 어긋나는 항목은 무시) ---\n" + learned;
             return out;
         } catch (Exception e) {
             RunLog.add("지침 파일을 읽지 못함: " + e.getMessage());

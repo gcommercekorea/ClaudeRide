@@ -80,6 +80,7 @@ public class AgentService extends AccessibilityService {
             }
         });
         voice = new VoiceInput(this, main, voiceListener);
+        voice.setGate(() -> !sessionActive && prefs().getBoolean(KEY_MEDIA_PAUSE, true) && musicPlaying());
         RunLog.init(this);
         SoundMuter.restoreAfterRestart(this); // in case the app stopped while sounds were muted
         wm = (WindowManager) getSystemService(WINDOW_SERVICE);
@@ -92,6 +93,7 @@ public class AgentService extends AccessibilityService {
         });
         cursor.attach();
         main.postDelayed(this::applyPrefs, 1500);
+        main.postDelayed(mediaGuard, 3000);
     }
 
     private volatile long lastEvent;
@@ -148,7 +150,10 @@ public class AgentService extends AccessibilityService {
         Agent a = agent;
         agent = null;
         if (a != null) a.stop();
-        if (main != null) main.removeCallbacks(idleCheck);
+        if (main != null) {
+            main.removeCallbacks(idleCheck);
+            main.removeCallbacks(mediaGuard);
+        }
         if (voice != null) voice.destroy();
         SoundMuter.release(this, "session");
         SoundMuter.release(this, "beep");
@@ -165,11 +170,12 @@ public class AgentService extends AccessibilityService {
     static final String KEY_BARGE_IN = "barge_in";       // talk over Claude to interrupt it
     static final String KEY_HIDE_BUBBLE = "hide_bubble";
     static final String KEY_MUTE_BEEP = "mute_beep";        // silence the recognizer's "ding" on (re)start
+    static final String KEY_MEDIA_PAUSE = "media_pause";    // hold off listening while music/video plays
     static final String KEY_MUTE_TICKS = "mute_ticks";      // silence touch "tick" sounds while a session is open
     private static final long IDLE_END_MS = 3 * 60_000;  // a quiet session closes itself
 
     /** Ways speech recognition may write "클로드". */
-    private static final String[] WAKE_WORDS = {"클로드", "클라우드", "글로드", "크로드", "클로두", "클로브", "크로브", "claude"};
+    private static final String[] WAKE_WORDS = {"클로드", "클라우드", "글로드", "크로드", "클로두", "클로브", "크로브", "끌로드", "클로바", "claude"};
     private static final String[] STOP_WORDS = {"멈춰", "멈춤", "그만해", "그만", "정지", "스톱", "취소"};
     private static final String[] END_WORDS = {"대화끝", "대화종료", "끝내자", "끝낼게", "그만하자", "수고했어", "됐어고마워", "이제됐어"};
     private static final String[] MIC_OFF_WORDS = {"듣기꺼", "듣기종료", "듣기그만", "마이크꺼"};
@@ -194,6 +200,7 @@ public class AgentService extends AccessibilityService {
             lastActivity = android.os.SystemClock.uptimeMillis();
             if (!sessionActive) {
                 sessionActive = true;
+                musicAtSessionStart = musicPlaying();
                 RunLog.init(this);
                 // Claude's taps would make the phone's touch sound ("틱틱") every time: silence system sounds
                 // for the whole conversation, restored when it ends.
@@ -236,6 +243,7 @@ public class AgentService extends AccessibilityService {
             if (cursor != null) cursor.fadeOutLater();
             main.removeCallbacks(idleCheck);
             if (!prefs().getBoolean(KEY_LISTEN, true)) voice.stop();
+            else voice.recheckGate(); // music playing: don't keep the microphone (it would pause the music)
             if (message != null) notice(message);
             StartTile.refresh(this);
         });
@@ -254,6 +262,41 @@ public class AgentService extends AccessibilityService {
         if (a != null && a.isBusy()) a.cancelTurn();
         if (tts != null) tts.stop();
     }
+
+    // ---- music/video playing: listening must not take the audio away from it
+
+    private boolean musicAtSessionStart;
+    private long musicSince;
+    private volatile long lastSpeechEnd;
+
+    /** Another app is playing sound (our own voice excluded). */
+    boolean musicPlaying() {
+        android.media.AudioManager am = (android.media.AudioManager) getSystemService(AUDIO_SERVICE);
+        if (am == null || !am.isMusicActive()) return false;
+        if (tts != null && tts.isSpeaking()) return false;
+        return android.os.SystemClock.uptimeMillis() - lastSpeechEnd > 1500;
+    }
+
+    private final Runnable mediaGuard = new Runnable() {
+        @Override public void run() {
+            long now = android.os.SystemClock.uptimeMillis();
+            boolean playing = prefs().getBoolean(KEY_MEDIA_PAUSE, true) && musicPlaying();
+            if (!playing) musicSince = 0;
+            else if (musicSince == 0) musicSince = now;
+            if (playing && now - musicSince >= 2000) {
+                if (sessionActive) {
+                    // Music started during the conversation (e.g. Claude played a song) and Claude is done:
+                    // end the conversation so listening doesn't pause the music.
+                    Agent a = agent;
+                    if (!musicAtSessionStart && (a == null || !a.isBusy()))
+                        endSession("음악이 나오는 동안은 듣기를 쉬어요 · 부르려면 주황 아이콘을 누르세요");
+                } else {
+                    voice.recheckGate();
+                }
+            }
+            main.postDelayed(this, 1500);
+        }
+    };
 
     private final Runnable idleCheck = new Runnable() {
         @Override public void run() {
@@ -450,6 +493,7 @@ public class AgentService extends AccessibilityService {
 
     private void onSpeechEnd() {
         if (tts != null && tts.isSpeaking()) return;
+        lastSpeechEnd = android.os.SystemClock.uptimeMillis();
         if (voice != null) voice.setSpeaking(null);
         Agent a = agent;
         if (overlay != null) overlay.setBarMode(a != null && a.isBusy()
@@ -506,6 +550,11 @@ public class AgentService extends AccessibilityService {
         @Override public void onBargeIn() {
             // The user talks over Claude: stop speaking and listen.
             if (tts != null && tts.isSpeaking()) tts.stop();
+        }
+
+        @Override public void onPausedForMedia(boolean paused) {
+            if (overlay != null) overlay.setListening(!paused && prefs().getBoolean(KEY_LISTEN, true));
+            RunLog.add(paused ? "🎵 음악·영상 재생 중 → 듣기 잠시 멈춤" : "🎵 재생 끝 → 다시 듣기");
         }
 
         @Override public void onFatal(String message) {

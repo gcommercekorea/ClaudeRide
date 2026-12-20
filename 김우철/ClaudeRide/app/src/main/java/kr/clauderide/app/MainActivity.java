@@ -378,6 +378,10 @@ public class MainActivity extends Activity {
                     prefs.edit().putBoolean(AgentService.KEY_BARGE_IN, on).apply();
                     applyServicePrefs();
                 });
+        toggle(options, "음악·영상이 나오면 듣기 쉬기", "유튜브·음악이 끊기지 않게, 재생 중에는 '클로드' 부르기 듣기를 멈춰요 "
+                        + "(아이콘을 누르면 대화할 수 있어요). Claude가 노래를 틀면 대화도 끝내요",
+                prefs.getBoolean(AgentService.KEY_MEDIA_PAUSE, true),
+                (b, on) -> prefs.edit().putBoolean(AgentService.KEY_MEDIA_PAUSE, on).apply());
         toggle(options, "'띠링' 소리 끄기", "말이 없을 때 반복되는 음성 인식 시작음을 없애요",
                 prefs.getBoolean(AgentService.KEY_MUTE_BEEP, true), (b, on) -> {
                     prefs.edit().putBoolean(AgentService.KEY_MUTE_BEEP, on).apply();

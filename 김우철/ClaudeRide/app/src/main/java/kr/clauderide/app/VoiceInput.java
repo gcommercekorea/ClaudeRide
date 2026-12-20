@@ -41,6 +41,38 @@ final class VoiceInput {
         void onBargeIn();
         /** Listening could not continue (no permission, no recognizer). */
         void onFatal(String message);
+
+        /** Listening paused (true) or resumed (false) because music/video is playing. */
+        void onPausedForMedia(boolean paused);
+    }
+
+    /** Decides whether listening must hold off right now (e.g. music is playing and no conversation is open). */
+    interface Gate { boolean holdOff(); }
+
+    private Gate gate;
+    private boolean heldOff;
+
+    void setGate(Gate g) { gate = g; }
+
+    /**
+     * The recognizer takes the phone's audio focus whenever it starts, which pauses YouTube/music. While the gate
+     * says so, stop listening and don't restart; check again every 2 seconds.
+     */
+    void recheckGate() {
+        if (!running || gate == null || !gate.holdOff()) return;
+        if (active && recognizer != null) {
+            try { recognizer.cancel(); } catch (Exception ignored) { }
+            active = false;
+        }
+        holdOffNow();
+    }
+
+    private void holdOffNow() {
+        if (!heldOff) {
+            heldOff = true;
+            listener.onPausedForMedia(true);
+        }
+        schedule(2000);
     }
 
     /** Phrase endings that mean "I'm not done yet". */
@@ -96,7 +128,7 @@ final class VoiceInput {
         SoundMuter.mute(ctx, AudioManager.STREAM_SYSTEM, "beep");
         SoundMuter.mute(ctx, AudioManager.STREAM_NOTIFICATION, "beep");
         // Media too, but never while music/video or our own voice is playing.
-        if (!am.isMusicActive() && !appSpeaking()) SoundMuter.mute(ctx, AudioManager.STREAM_MUSIC, "beep");
+        // Never the media stream: it would cut out music/video the user is playing.
         beepMuted = true;
         main.removeCallbacks(unmute);
         main.postDelayed(unmute, 1500); // safety net if the recognizer never reports ready
@@ -202,6 +234,14 @@ final class VoiceInput {
 
     private void listenNow() {
         if (!running || active || paused) return;
+        if (gate != null && gate.holdOff()) {
+            holdOffNow();
+            return;
+        }
+        if (heldOff) {
+            heldOff = false;
+            listener.onPausedForMedia(false);
+        }
         if (recognizer == null) {
             recognizer = SpeechRecognizer.createSpeechRecognizer(ctx);
             recognizer.setRecognitionListener(callbacks);

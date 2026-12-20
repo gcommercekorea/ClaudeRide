@@ -90,7 +90,13 @@ final class SessionLearner {
         for (String line : transcript) log.append(line).append('\n');
         String t = log.length() > MAX_TRANSCRIPT ? "…" + log.substring(log.length() - MAX_TRANSCRIPT) : log.toString();
         String before = notes(ctx);
-        String prompt = "## 지금까지의 노트\n" + (before.isEmpty() ? "(없음)" : before)
+        String fixed = "";
+        try (java.io.InputStream in = ctx.getAssets().open("guidelines.md")) {
+            fixed = ClaudeClient.read(in).trim();
+        } catch (Exception ignored) { }
+        String prompt = (fixed.isEmpty() ? "" : "## 앱의 고정 지침 (이것과 같은 내용은 노트에 다시 쓰지 말고, 어긋나는 노트 항목은 빼세요)\n"
+                + fixed + "\n\n")
+                + "## 지금까지의 노트\n" + (before.isEmpty() ? "(없음)" : before)
                 + "\n\n## 방금 끝난 세션 기록\n" + t;
 
         ClaudeClient client = new ClaudeClient(apiKey, model);
