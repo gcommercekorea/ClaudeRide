@@ -108,8 +108,11 @@ final class AssistantOverlay {
                 WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE | WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
                 PixelFormat.TRANSLUCENT);
         bubbleLp.gravity = Gravity.TOP | Gravity.END;
-        bubbleLp.x = dp(6);
-        bubbleLp.y = ctx.getResources().getDisplayMetrics().heightPixels * 2 / 5;
+        // Default: bottom right (above the navigation bar); a dragged/moved position is remembered.
+        android.content.SharedPreferences p = ctx.getSharedPreferences(MainActivity.PREFS, 0);
+        bubbleLp.x = p.getInt(KEY_BUBBLE_X, dp(6));
+        bubbleLp.y = p.getInt(KEY_BUBBLE_Y, defaultBubbleY());
+        clampBubble();
         bubble.setOnTouchListener(new View.OnTouchListener() {
             final int slop = ViewConfiguration.get(ctx).getScaledTouchSlop();
             float sx, sy;
@@ -141,6 +144,11 @@ final class AssistantOverlay {
                         return true;
                     case MotionEvent.ACTION_UP:
                         main.removeCallbacks(longPress);
+                        if (dragging) {
+                            clampBubble();
+                            try { wm.updateViewLayout(bubble, bubbleLp); } catch (Exception ignored) { }
+                            saveBubblePos();
+                        }
                         if (!dragging && !longPressed) actions.onBubbleTap();
                         return true;
                     case MotionEvent.ACTION_CANCEL:
@@ -153,6 +161,46 @@ final class AssistantOverlay {
         bubble.setVisibility(bubbleHidden ? View.GONE : View.VISIBLE);
         if (bubbleHidden) bubbleLp.flags |= WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE;
         try { wm.addView(bubble, bubbleLp); } catch (Exception e) { bubble = null; }
+    }
+
+    static final String KEY_BUBBLE_X = "bubble_x", KEY_BUBBLE_Y = "bubble_y";
+
+    private int defaultBubbleY() {
+        return ctx.getResources().getDisplayMetrics().heightPixels - dp(48) - dp(160);
+    }
+
+    /** Keeps the icon fully on the screen (it could be dragged past an edge and get lost). */
+    private void clampBubble() {
+        android.util.DisplayMetrics m = ctx.getResources().getDisplayMetrics();
+        int size = dp(48);
+        bubbleLp.x = Math.max(0, Math.min(m.widthPixels - size, bubbleLp.x));
+        bubbleLp.y = Math.max(dp(24), Math.min(m.heightPixels - size - dp(48), bubbleLp.y));
+    }
+
+    private void saveBubblePos() {
+        ctx.getSharedPreferences(MainActivity.PREFS, 0).edit()
+                .putInt(KEY_BUBBLE_X, bubbleLp.x).putInt(KEY_BUBBLE_Y, bubbleLp.y).apply();
+    }
+
+    /**
+     * Moves the small icon to a spot on the screen (voice request "아이콘 오른쪽 아래로 옮겨 줘").
+     * where: bottom_right, bottom_left, middle_right, middle_left, top_right, top_left. Main thread.
+     */
+    boolean bubbleHidden() { return bubbleHidden; }
+
+    boolean moveBubble(String where) {
+        if (bubble == null || bubbleLp == null) return false;
+        android.util.DisplayMetrics m = ctx.getResources().getDisplayMetrics();
+        int size = dp(48);
+        String w = where == null ? "" : where;
+        bubbleLp.x = w.endsWith("left") ? m.widthPixels - size - dp(6) : dp(6); // gravity END: x counts from the right
+        if (w.startsWith("top")) bubbleLp.y = m.heightPixels / 6;
+        else if (w.startsWith("middle")) bubbleLp.y = m.heightPixels * 2 / 5;
+        else bubbleLp.y = defaultBubbleY();
+        clampBubble();
+        try { wm.updateViewLayout(bubble, bubbleLp); } catch (Exception ignored) { }
+        saveBubblePos();
+        return true;
     }
 
     private void createOrb() {

@@ -151,6 +151,13 @@ public class Agent implements Runnable {
                 "issue page on the phone; then tap its submit button). Use it when the user asks you to update or " +
                 "improve yourself ('업데이트해줘', '다음부터는 이렇게 해', '이거 고쳐줘'). Write a clear, self-contained " +
                 "instruction in Korean: what went wrong and what to do instead.", props("request", "string"), "request"));
+        JSONObject spot = new JSONObject().put("type", "string")
+                .put("enum", new JSONArray().put("bottom_right").put("bottom_left").put("middle_right")
+                        .put("middle_left").put("top_right").put("top_left"));
+        t.put(tool("move_icon", "Move this app's small orange icon to another spot (and show it if it was hidden). " +
+                "Use it when the user says they can't see the icon or asks to move it ('아이콘 오른쪽 아래로 옮겨 줘'). " +
+                "Screenshots never show the icon, so don't look for it on the screen.",
+                new JSONObject().put("position", spot), "position"));
         t.put(tool("highlight", "Draw a circle on the screen around (x, y) to show the user something, with an " +
                 "optional short label.", props("x", "integer", "y", "integer", "radius", "integer", "label", "string"),
                 "x", "y"));
@@ -620,6 +627,8 @@ public class Agent implements Runnable {
             }
             case "request_update":
                 return svc.openImprovementRequest(in.optString("request"));
+            case "move_icon":
+                return svc.moveIcon(in.optString("position", "bottom_right"));
             case "highlight": {
                 float x = px(in.optDouble("x")), y = px(in.optDouble("y"));
                 float r = in.has("radius") ? px(in.optDouble("radius")) : 0;

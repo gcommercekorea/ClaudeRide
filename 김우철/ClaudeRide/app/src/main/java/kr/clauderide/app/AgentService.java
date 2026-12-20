@@ -80,7 +80,9 @@ public class AgentService extends AccessibilityService {
             }
         });
         voice = new VoiceInput(this, main, voiceListener);
-        voice.setGate(() -> !sessionActive && prefs().getBoolean(KEY_MEDIA_PAUSE, true) && musicPlaying());
+        // Also hold off inside a session once Claude started music: the recognizer would otherwise pause it.
+        voice.setGate(() -> (!sessionActive || musicStartedInSession)
+                && prefs().getBoolean(KEY_MEDIA_PAUSE, true) && musicPlaying());
         RunLog.init(this);
         SoundMuter.restoreAfterRestart(this); // in case the app stopped while sounds were muted
         wm = (WindowManager) getSystemService(WINDOW_SERVICE);
@@ -201,6 +203,7 @@ public class AgentService extends AccessibilityService {
             if (!sessionActive) {
                 sessionActive = true;
                 musicAtSessionStart = musicPlaying();
+                musicStartedInSession = false;
                 RunLog.init(this);
                 // Claude's taps would make the phone's touch sound ("틱틱") every time: silence system sounds
                 // for the whole conversation, restored when it ends.
@@ -266,7 +269,30 @@ public class AgentService extends AccessibilityService {
     // ---- music/video playing: listening must not take the audio away from it
 
     private boolean musicAtSessionStart;
+    private volatile boolean musicStartedInSession;
     private long musicSince;
+
+    /** Moves the small orange icon (tool move_icon). Any thread. */
+    public String moveIcon(String where) {
+        java.util.concurrent.CountDownLatch done = new java.util.concurrent.CountDownLatch(1);
+        final boolean[] ok = {false};
+        main.post(() -> {
+            try {
+                if (overlay != null) {
+                    if (overlay.bubbleHidden()) { // the user wants to see it: undo '아이콘 숨기기'
+                        prefs().edit().putBoolean(KEY_HIDE_BUBBLE, false).apply();
+                        overlay.setBubbleHidden(false);
+                    }
+                    ok[0] = overlay.moveBubble(where);
+                }
+            } finally {
+                done.countDown();
+            }
+        });
+        try { done.await(2, java.util.concurrent.TimeUnit.SECONDS); } catch (InterruptedException ignored) { }
+        return ok[0] ? "아이콘을 옮겼어요 (" + where + "). 위치는 기억돼요. 화면 캡처에는 아이콘이 안 보이니 확인하려고 찾지 마세요."
+                : "아이콘을 옮기지 못했어요";
+    }
     private volatile long lastSpeechEnd;
 
     /** Another app is playing sound (our own voice excluded). */
@@ -283,16 +309,22 @@ public class AgentService extends AccessibilityService {
             boolean playing = prefs().getBoolean(KEY_MEDIA_PAUSE, true) && musicPlaying();
             if (!playing) musicSince = 0;
             else if (musicSince == 0) musicSince = now;
-            if (playing && now - musicSince >= 2000) {
-                if (sessionActive) {
-                    // Music started during the conversation (e.g. Claude played a song) and Claude is done:
-                    // end the conversation so listening doesn't pause the music.
-                    Agent a = agent;
-                    if (!musicAtSessionStart && (a == null || !a.isBusy()))
-                        endSession("음악이 나오는 동안은 듣기를 쉬어요 · 부르려면 주황 아이콘을 누르세요");
-                } else {
-                    voice.recheckGate();
-                }
+            if (sessionActive && playing && !musicAtSessionStart && !musicStartedInSession) {
+                // Music started during the conversation (e.g. Claude played a song). Remember it at the first
+                // sight: the recognizer restarts often and takes the audio focus, pausing the video again, so the
+                // music may never stay on for 2 seconds in a row (the session then never ended).
+                musicStartedInSession = true;
+                RunLog.add("🎵 대화 중 재생 시작 감지 → 지금 하던 일을 마치면 대화를 끝내요");
+                voice.recheckGate();
+            }
+            if (sessionActive) {
+                // Claude is done (even if it mentioned another request): end the conversation so listening
+                // doesn't pause the music.
+                Agent a = agent;
+                if (musicStartedInSession && (a == null || !a.isBusy()) && (tts == null || !tts.isSpeaking()))
+                    endSession("음악이 나오는 동안은 듣기를 쉬어요 · 부르려면 주황 아이콘을 누르세요");
+            } else if (playing && now - musicSince >= 2000) {
+                voice.recheckGate();
             }
             main.postDelayed(this, 1500);
         }
