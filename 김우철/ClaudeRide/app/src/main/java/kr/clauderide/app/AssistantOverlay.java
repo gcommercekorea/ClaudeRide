@@ -433,6 +433,37 @@ final class AssistantOverlay {
         });
     }
 
+    /**
+     * While Claude taps or swipes, the icon, the top bar and its caption disappear and let touches through,
+     * so they never cover or catch the target (e.g. a search box under the bar). Restored shortly after.
+     */
+    private final Runnable restoreAfterGesture = () -> applyGestureClear(false);
+
+    void clearForGesture() {
+        main.post(() -> {
+            main.removeCallbacks(restoreAfterGesture);
+            applyGestureClear(true);
+            main.postDelayed(restoreAfterGesture, 1500);
+        });
+    }
+
+    private void applyGestureClear(boolean clear) {
+        float a = clear ? 0f : 1f;
+        if (bubble != null && bubbleLp != null && !bubbleHidden) {
+            bubble.setAlpha(a);
+            if (clear) bubbleLp.flags |= WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE;
+            else bubbleLp.flags &= ~WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE;
+            try { wm.updateViewLayout(bubble, bubbleLp); } catch (Exception ignored) { }
+        }
+        if (bar != null && barLp != null) {
+            bar.setAlpha(a);
+            if (clear || !barVisible) barLp.flags |= WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE;
+            else barLp.flags &= ~WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE;
+            try { wm.updateViewLayout(bar, barLp); } catch (Exception ignored) { }
+        }
+        if (barCaption != null) barCaption.setAlpha(a);
+    }
+
     // ------------------------------------------------------------------------------------ drawing
 
     /** An original orange spark (rays of different lengths around a centre). */

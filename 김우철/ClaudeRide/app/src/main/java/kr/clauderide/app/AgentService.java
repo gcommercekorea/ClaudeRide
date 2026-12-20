@@ -753,6 +753,10 @@ public class AgentService extends AccessibilityService {
                 .build();
         CountDownLatch done = new CountDownLatch(1);
         AtomicBoolean ok = new AtomicBoolean(false);
+        if (overlay != null) {
+            overlay.clearForGesture(); // our overlays must not cover or catch the touch
+            Thread.sleep(40);          // let the window manager apply the pass-through first
+        }
         main.post(() -> {
             boolean sent = dispatchGesture(g, new GestureResultCallback() {
                 @Override public void onCompleted(GestureDescription d) { ok.set(true); done.countDown(); }
