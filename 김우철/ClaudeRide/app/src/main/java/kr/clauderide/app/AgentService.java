@@ -81,8 +81,8 @@ public class AgentService extends AccessibilityService {
         });
         voice = new VoiceInput(this, main, voiceListener);
         // Also hold off inside a session once Claude started music: the recognizer would otherwise pause it.
-        voice.setGate(() -> (!sessionActive || musicStartedInSession)
-                && prefs().getBoolean(KEY_MEDIA_PAUSE, true) && musicPlaying());
+        voice.setGate(this::holdOffListening);
+        registerScreenReceiver();
         RunLog.init(this);
         SoundMuter.restoreAfterRestart(this); // in case the app stopped while sounds were muted
         wm = (WindowManager) getSystemService(WINDOW_SERVICE);
@@ -145,6 +145,65 @@ public class AgentService extends AccessibilityService {
     }
     @Override public void onInterrupt() { }
 
+    // ---- when not to keep the microphone on
+
+    /** True while the settings screen of this app is open (no need to listen for "클로드" there). */
+    private static volatile boolean appScreenOpen;
+    private volatile String holdReason = "";
+
+    /** Called by MainActivity when its screen opens/closes. */
+    static void setAppScreenOpen(boolean open) {
+        appScreenOpen = open;
+        AgentService s = instance;
+        if (s != null && s.main != null) s.main.post(() -> { if (s.voice != null) s.voice.recheckGate(); });
+    }
+
+    private boolean screenOffOrLocked() {
+        android.os.PowerManager pm = (android.os.PowerManager) getSystemService(POWER_SERVICE);
+        android.app.KeyguardManager km = (android.app.KeyguardManager) getSystemService(KEYGUARD_SERVICE);
+        return (pm != null && !pm.isInteractive()) || (km != null && km.isKeyguardLocked());
+    }
+
+    /**
+     * Listening (the microphone) is held off when it isn't needed: screen off or locked, this app's own screen
+     * open, or music/video playing (the recognizer would pause it). A conversation keeps listening, except
+     * after Claude itself started music.
+     */
+    private boolean holdOffListening() {
+        if ((!sessionActive || musicStartedInSession) && prefs().getBoolean(KEY_MEDIA_PAUSE, true) && musicPlaying()) {
+            holdReason = "음악·영상 재생 중";
+            return true;
+        }
+        if (sessionActive) return false;
+        if (screenOffOrLocked()) {
+            holdReason = "화면 꺼짐/잠금";
+            return true;
+        }
+        if (appScreenOpen) {
+            holdReason = "앱 설정 화면 열림";
+            return true;
+        }
+        return false;
+    }
+
+    private android.content.BroadcastReceiver screenReceiver;
+
+    private void registerScreenReceiver() {
+        screenReceiver = new android.content.BroadcastReceiver() {
+            @Override public void onReceive(android.content.Context c, Intent i) {
+                if (Intent.ACTION_SCREEN_OFF.equals(i.getAction())) {
+                    // Screen off: Claude can't use a locked phone anyway. End the conversation, free the microphone.
+                    if (sessionActive) endSession(null);
+                    if (main != null) main.postDelayed(() -> voice.recheckGate(), 300);
+                }
+                // Screen on / unlocked: the gate notices within 2 seconds and listening resumes by itself.
+            }
+        };
+        android.content.IntentFilter f = new android.content.IntentFilter(Intent.ACTION_SCREEN_OFF);
+        f.addAction(Intent.ACTION_USER_PRESENT);
+        registerReceiver(screenReceiver, f);
+    }
+
     @Override
     public void onDestroy() {
         instance = null;
@@ -157,6 +216,9 @@ public class AgentService extends AccessibilityService {
             main.removeCallbacks(mediaGuard);
         }
         if (voice != null) voice.destroy();
+        if (screenReceiver != null) {
+            try { unregisterReceiver(screenReceiver); } catch (Exception ignored) { }
+        }
         SoundMuter.release(this, "session");
         SoundMuter.release(this, "beep");
         if (tts != null) tts.shutdown();
@@ -403,7 +465,7 @@ public class AgentService extends AccessibilityService {
     }
 
     /** After an improvement request: check a few times for the new version and tell the user when it is out. */
-    private void watchForUpdate() {
+    void watchForUpdate() {
         for (long min : new long[]{6, 10, 15, 25}) {
             main.postDelayed(() -> Updater.check(this, true, info -> {
                 if (info != null && info.newer && !announcedVersion.equals(info.versionName)) {
@@ -586,7 +648,7 @@ public class AgentService extends AccessibilityService {
 
         @Override public void onPausedForMedia(boolean paused) {
             if (overlay != null) overlay.setListening(!paused && prefs().getBoolean(KEY_LISTEN, true));
-            RunLog.add(paused ? "🎵 음악·영상 재생 중 → 듣기 잠시 멈춤" : "🎵 재생 끝 → 다시 듣기");
+            RunLog.add(paused ? "🎤 듣기 잠시 멈춤 (" + holdReason + ") · 마이크 꺼짐" : "🎤 다시 듣기 (" + holdReason + " 끝)");
         }
 
         @Override public void onFatal(String message) {

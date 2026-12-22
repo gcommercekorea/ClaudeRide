@@ -15,6 +15,7 @@ import android.graphics.drawable.RippleDrawable;
 import android.net.Uri;
 import android.os.Bundle;
 import android.provider.Settings;
+import android.speech.RecognizerIntent;
 import android.text.InputType;
 import android.text.TextUtils;
 import android.util.TypedValue;
@@ -46,7 +47,9 @@ public class MainActivity extends Activity {
             {"claude-sonnet-5-5", "Sonnet 5.5", "조금 느리지만 더 정확해요"},
             {"claude-opus-5-5", "Opus 5.5", "가장 똑똑하지만 비싸요"},
     };
-    private static final int REQ_MIC = 2;
+    private static final int REQ_MIC = 2, REQ_FIX_SPEECH = 3;
+    private EditText fixBox;
+    private TextView fixStatus, fixHistory;
 
     // Palette
     private static final int BG = 0xFFF7F3EE, CARD = 0xFFFFFFFF, INK = 0xFF1F1B16, SUB = 0xFF6F675E,
@@ -298,6 +301,33 @@ public class MainActivity extends Activity {
         readiness.setPadding(dp(14), dp(10), dp(14), dp(10));
         root.addView(readiness, wide(14));
 
+        // Improve the app: type or say what to fix, send, and a new version is built right away.
+        LinearLayout fix = card(root, null, "💬 Claude Ride 고치기",
+                "고쳤으면 하는 점을 적거나 말로 하고 보내면, 바로 반영돼서 보통 5~10분 뒤 새 버전이 나와요.");
+        fixBox = field(fix, "예: 유튜브 검색할 때 검색창을 못 찾아요", "", false);
+        fixBox.setSingleLine(false);
+        fixBox.setMinLines(2);
+        fixBox.setMaxLines(6);
+        fixBox.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE
+                | InputType.TYPE_TEXT_FLAG_CAP_SENTENCES);
+        button(fix, "🎤  말로 하기", false, v -> {
+            Intent i = new Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH);
+            i.putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM);
+            i.putExtra(RecognizerIntent.EXTRA_LANGUAGE, "ko-KR");
+            i.putExtra(RecognizerIntent.EXTRA_PROMPT, "무엇을 고칠까요? 말씀해 주세요");
+            try {
+                startActivityForResult(i, REQ_FIX_SPEECH);
+            } catch (Exception e) {
+                Toast.makeText(this, "이 폰에서 음성 입력을 쓸 수 없어요", Toast.LENGTH_SHORT).show();
+            }
+        });
+        button(fix, "보내고 바로 업데이트", true, v -> sendFix());
+        fixStatus = text("", 13.5f, SUB, false);
+        fixStatus.setVisibility(View.GONE);
+        fix.addView(fixStatus, wide(10));
+        fixHistory = text("", 12.5f, SUB, false);
+        fix.addView(fixHistory, wide(10));
+
         // ①②③ Setup
         LinearLayout setup = card(root, "1", "시작 준비", "처음 한 번만 하면 돼요. 세 가지가 모두 초록색이면 준비 끝!");
         serviceChip = subhead(setup, "① 접근성 권한 (화면 보고 누르기)", true, 16);
@@ -359,7 +389,7 @@ public class MainActivity extends Activity {
         talk.addView(usage, wide(10));
 
         LinearLayout options = card(root, null, "듣기 · 화면 설정", null);
-        Switch listen = toggle(options, "\"클로드\"라고 부르면 대화 시작", "계속 듣고 있다가 이름을 부르면 대답해요",
+        Switch listen = toggle(options, "\"클로드\"라고 부르면 대화 시작", "켜 두면 이름을 듣기 위해 마이크가 켜져 있어서 폰 위쪽에 마이크 표시가 떠요. 녹음 파일은 만들지 않고, '클로드'라고 부르지 않은 말은 Claude에게 보내지 않아요. 화면이 꺼지거나 잠겼을 때, 이 앱 화면을 볼 때, 음악이 나올 때는 마이크를 저절로 꺼요",
                 prefs.getBoolean(AgentService.KEY_LISTEN, true), (b, on) -> {
                     prefs.edit().putBoolean(AgentService.KEY_LISTEN, on).apply();
                     applyServicePrefs();
@@ -573,8 +603,108 @@ public class MainActivity extends Activity {
     }
 
     @Override
+    protected void onActivityResult(int req, int res, Intent data) {
+        super.onActivityResult(req, res, data);
+        if (req != REQ_FIX_SPEECH || res != RESULT_OK || data == null) return;
+        java.util.ArrayList<String> r = data.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS);
+        if (r == null || r.isEmpty()) return;
+        String cur = fixBox.getText().toString().trim();
+        fixBox.setText(cur.isEmpty() ? r.get(0) : cur + " " + r.get(0));
+        fixBox.setSelection(fixBox.getText().length());
+        Toast.makeText(this, "확인하고 '보내고 바로 업데이트'를 눌러 주세요", Toast.LENGTH_SHORT).show();
+    }
+
+    /** Sends the improvement request as a GitHub issue; the auto-update workflow builds a new version from it. */
+    private void sendFix() {
+        String req = fixBox.getText().toString().trim();
+        if (req.length() < 4) {
+            Toast.makeText(this, "고칠 점을 조금 더 자세히 적어 주세요", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        String log = RunLog.lastRun();
+        if (log.length() > 2500) log = "…" + log.substring(log.length() - 2500);
+        String title = "[개선 요청] " + (req.length() > 60 ? req.substring(0, 60) + "…" : req).replace('\n', ' ');
+        String body = "## 개선 요청 (앱 화면에서 직접 보냄)\n" + req + "\n\n## 최근 실행 기록\n```\n" + log + "\n```\n";
+        if (!GitHubReporter.enabled(this)) {
+            try {
+                String url = "https://github.com/" + Updater.repo(this) + "/issues/new?labels=auto-report&title="
+                        + enc(title) + "&body=" + enc(body);
+                startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(url)));
+                Toast.makeText(this, "GitHub 화면에서 'Create'를 눌러 주세요 (⑧에 토큰을 넣으면 이 단계가 없어져요)",
+                        Toast.LENGTH_LONG).show();
+            } catch (Exception e) {
+                Toast.makeText(this, "브라우저를 열 수 없어요: " + e.getMessage(), Toast.LENGTH_LONG).show();
+            }
+            return;
+        }
+        fixStatus.setVisibility(View.VISIBLE);
+        fixStatus.setText("보내는 중…");
+        new Thread(() -> {
+            String msg;
+            boolean ok;
+            try {
+                GitHubReporter.post(this, title, body);
+                msg = "✓ 보냈어요. 지금 반영하고 있어요 — 보통 5~10분 뒤 ⑥ 업데이트에 새 버전이 떠요. 나오면 알려 드릴게요.";
+                ok = true;
+            } catch (Exception e) {
+                msg = "보내지 못했어요: " + e.getMessage();
+                ok = false;
+            }
+            String m = msg;
+            boolean sent = ok;
+            runOnUiThread(() -> {
+                fixStatus.setText(m);
+                fixStatus.setTextColor(sent ? OK : BAD);
+                if (sent) {
+                    fixBox.setText("");
+                    RunLog.add("📝 개선 요청 (앱 화면): " + req);
+                    if (AgentService.instance != null) AgentService.instance.watchForUpdate();
+                    loadFixHistory();
+                }
+            });
+        }).start();
+    }
+
+    /** Shows the last few improvement requests and whether they were applied. */
+    private void loadFixHistory() {
+        new Thread(() -> {
+            StringBuilder sb = new StringBuilder();
+            try {
+                java.net.HttpURLConnection c = (java.net.HttpURLConnection) new java.net.URL("https://api.github.com/repos/"
+                        + Updater.repo(this) + "/issues?state=all&per_page=20").openConnection();
+                c.setRequestProperty("Accept", "application/vnd.github+json");
+                c.setRequestProperty("User-Agent", "ClaudeRide-app");
+                c.setConnectTimeout(10000);
+                c.setReadTimeout(10000);
+                org.json.JSONArray arr = new org.json.JSONArray(ClaudeClient.read(c.getInputStream()));
+                int n = 0;
+                for (int i = 0; i < arr.length() && n < 3; i++) {
+                    org.json.JSONObject o = arr.getJSONObject(i);
+                    String t = o.optString("title");
+                    if (!t.startsWith("[개선 요청]") && !t.startsWith("[오류 보고]")) continue;
+                    n++;
+                    boolean done = "closed".equals(o.optString("state"));
+                    t = t.replaceFirst("^\\[[^\\]]+\\]\\s*", "");
+                    if (t.length() > 40) t = t.substring(0, 40) + "…";
+                    sb.append(done ? "✓ 반영됨  " : "⏳ 처리 중  ").append(t).append('\n');
+                }
+            } catch (Exception ignored) { }
+            String text = sb.length() == 0 ? "" : "최근 요청\n" + sb.toString().trim();
+            runOnUiThread(() -> fixHistory.setText(text));
+        }).start();
+    }
+
+    @Override
+    protected void onPause() {
+        super.onPause();
+        AgentService.setAppScreenOpen(false);
+    }
+
+    @Override
     protected void onResume() {
         super.onResume();
+        AgentService.setAppScreenOpen(true);
+        loadFixHistory();
         refresh();
         Updater.check(this, false, info -> showUpdate(info, false));
     }
