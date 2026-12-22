@@ -36,7 +36,7 @@
    코드: `AgentService.openApp`의 `APP_ALIASES`와 점수(이름 일부만 같은 앱은 낮은 점수 + 결과에 주의 문구).
 8. 스마트스토어센터 스토어 전환 = 메뉴를 중간부터 밀어서 '스토어 이동'. '사업자몰' 같은 비슷한 항목을 추측해서 누르지 않기.
 9. 사용자가 말하는 도중이면 끝까지 듣고 움직이기. 코드: `AgentService.waitWhileUserSpeaking`, 말하는 중 계획된 동작은
-   "Not executed: the user started talking"으로 돌려줌. 말 끝 판단 대기 0.9초(이어질 말투면 2.5초).
+   "Not executed: the user started talking"으로 돌려줌. 말 끝 판단 대기 2초(이어질 말투면 3초) — 0.9초는 말이 끊긴다는 요청으로 늘림.
 10. "업데이트해줘"는 거절하지 말고 `request_update` 도구로 GitHub에 '[개선 요청]' 이슈를 남김 → auto-update.yml이 바로 반영.
     Claude 앱의 Code 탭에 입력하러 가지 않음 (예전에 배운 방법, 이제 안 씀).
     업데이트 이야기가 나오면 고치기·빌드는 자동, 설치만 사용자가 '⑥ 업데이트'에서 누른다고 짧게 설명.
@@ -55,6 +55,7 @@
     (막대가 유튜브 검색창을 가려 누르기가 빗나가던 사례). 코드: `AssistantOverlay.clearForGesture`, `AgentService.gesture`에서 호출, 1.5초 뒤 복원.
 18. "앱 꺼 줘"는 최근 앱 화면에서 카드를 위로 밀어 닫기 (알림창 열지 않기). guidelines.md 16번.
 19. "히읗 해서"처럼 자모 이름을 말하면 그 자모(ㅎ)를 입력. guidelines.md 17번.
+20. 부탁을 이해 못 하면 그냥 끝내지 말고 헷갈리는 부분만 짧게 되묻기. guidelines.md 18번, `Agent.SYSTEM`에도 한 줄.
 
 ## 스스로 업그레이드하는 흐름
 1. 음성 세션이 끝나면 앱의 `SessionLearner`가 대화 기록(사용자 말, 비서 말, 동작과 결과)을 Claude에게 한 번 보내

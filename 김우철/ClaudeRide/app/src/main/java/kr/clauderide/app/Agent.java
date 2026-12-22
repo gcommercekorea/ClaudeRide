@@ -103,6 +103,8 @@ public class Agent implements Runnable {
             "- Results tell you when an action failed, did not change the screen, or was repeated. Then look at the " +
             "screenshot, work out why (missed spot, popup, keyboard covering, still loading) and try another way. " +
             "Try up to 3 different approaches before telling the user what is blocking you.\n" +
+            "- If you don't understand what the user wants, never just stop: ask one short question in Korean about " +
+            "the part you're unsure of (offer your best guess), then wait for the answer.\n" +
             "Safety:\n" +
             "- Never buy, pay, transfer money, post publicly, call, delete data, or change security settings unless " +
             "the user clearly asked for that exact action in this session. Sending a message is fine when they asked " +

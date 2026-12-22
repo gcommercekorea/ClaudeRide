@@ -78,8 +78,9 @@ final class VoiceInput {
     /** Phrase endings that mean "I'm not done yet". */
     private static final Pattern UNFINISHED = Pattern.compile(
             "(고|서|면|는데|은데|인데|니까|지만|거나|하고|랑|이랑|와|과|를|을|에|에서|로|으로|의|도|그리고|그래서|그러면|근데|그다음|다음에|음|어|저기|그)[\\s,.]*$");
-    private static final long WAIT_FINISHED_MS = 900;
-    private static final long WAIT_UNFINISHED_MS = 2500;
+    // User asked for 2–3 s before the turn ends (0.9 s cut them off mid-thought).
+    private static final long WAIT_FINISHED_MS = 2000;
+    private static final long WAIT_UNFINISHED_MS = 3000;
 
     private final Context ctx;
     private final Handler main;
@@ -251,8 +252,8 @@ final class VoiceInput {
         i.putExtra(RecognizerIntent.EXTRA_LANGUAGE, "ko-KR");
         i.putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true);
         // Hints (some recognizers ignore them): don't end a phrase on a short pause.
-        i.putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1500);
-        i.putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 1200);
+        i.putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 2500);
+        i.putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 2000);
         if (segmented && !segmentedFailed) {
             // One long session that reports each phrase as a segment, without stopping in between.
             i.putExtra(RecognizerIntent.EXTRA_SEGMENTED_SESSION, RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS);
