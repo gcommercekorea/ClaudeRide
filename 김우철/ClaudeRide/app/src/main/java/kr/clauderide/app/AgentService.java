@@ -309,10 +309,16 @@ public class AgentService extends AccessibilityService {
             main.removeCallbacks(idleCheck);
             if (!prefs().getBoolean(KEY_LISTEN, true)) voice.stop();
             else voice.recheckGate(); // music playing: don't keep the microphone (it would pause the music)
-            if (message != null) notice(message);
+            if (message != null) {
+                // "대화를 마쳤어요" (stop button / toggle): the user asked for it, so close the orb quickly (0.5 s).
+                lastStatus = message;
+                overlay.showOrb(message, MSG_ENDED.equals(message) ? 500 : 3500);
+            }
             StartTile.refresh(this);
         });
     }
+
+    private static final String MSG_ENDED = "대화를 마쳤어요";
 
     public void toggleSession() {
         if (sessionActive) endSession("대화를 마쳤어요");

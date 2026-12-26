@@ -84,6 +84,10 @@ public class Agent implements Runnable {
             "'최근 앱에서 닫을게요', not 'I'll close it from Recents'). Keep it very short and natural: usually one " +
             "sentence. No lists, markdown, emoji or long explanations.\n" +
             "- Questions about the screen or anything else: just answer. Requests to do something: do it with tools.\n" +
+            "- When the user wants to talk, asks for your opinion, ideas or advice ('어떻게 생각해?', '의견 줘', " +
+            "'같이 얘기하자'): be a thoughtful conversation partner, like chatting with Claude. Think it through and " +
+            "give a real answer in 2-4 natural spoken sentences (your view, a reason, a concrete suggestion), then " +
+            "you may end with one short follow-up question. No tools needed. Never reply with silence.\n" +
             "- For a multi-step task, you may say one short line first (e.g. '카카오톡 열어 볼게요'), then act.\n" +
             "- When a task is done, say the result in one short sentence and stop calling tools. That ends your turn; " +
             "the session stays open and the user may say more.\n" +
@@ -321,11 +325,19 @@ public class Agent implements Runnable {
             if (!st.usedTool) {
                 if (st.spoken.length() == 0 && "max_tokens".equals(resp.stopReason))
                     RunLog.error("응답이 길이 제한에 걸림");
-                if (st.spoken.length() == 0 && st.dropped.length() > 0 && !stopped) {
-                    // The answer came out in English only: ask for the same answer in one Korean sentence.
-                    messages.put(new JSONObject().put("role", "user").put("content", new JSONArray().put(text(
-                            "(방금 답을 영어로 했어요. 사용자에게는 한국어로만 말해야 해요. 같은 내용을 한국어 한 문장으로만 "
-                                    + "다시 말해 주세요. 도구는 쓰지 마세요.)"))));
+                if (st.spoken.length() == 0 && !stopped) {
+                    // Nothing was said: the answer came out in English only, or empty (e.g. only thinking).
+                    // Ask once more for a spoken Korean answer instead of leaving the user in silence.
+                    boolean english = st.dropped.length() > 0;
+                    String nudge = english
+                            ? "(방금 답을 영어로 했어요. 사용자에게는 한국어로만 말해야 해요. 같은 내용을 한국어 한 문장으로만 "
+                                    + "다시 말해 주세요. 도구는 쓰지 마세요.)"
+                            : "(방금 아무 말도 하지 않았어요. 사용자가 대답을 기다려요. 한국어로 대답해 주세요. 대화나 의견을 "
+                                    + "원하면 생각을 2~4문장으로 말해 주세요. 도구는 쓰지 마세요.)";
+                    boolean appended = resp.content.length() == 0; // no assistant message: keep roles alternating
+                    if (appended) messages.getJSONObject(messages.length() - 1).getJSONArray("content").put(text(nudge));
+                    else messages.put(new JSONObject().put("role", "user").put("content", new JSONArray().put(text(nudge))));
+                    if (!english) RunLog.add("⚠ 빈 답 → 한 번 더 요청");
                     Step again = new Step();
                     ClaudeClient.Result r2 = client.stream(system, toolset, legacy, messages, new ClaudeClient.BlockListener() {
                         @Override public void onBlock(JSONObject block, String err) { }
@@ -334,8 +346,12 @@ public class Agent implements Runnable {
                     flushSpeech(again);
                     if (r2.content.length() > 0)
                         messages.put(new JSONObject().put("role", "assistant").put("content", r2.content));
-                    else messages.remove(messages.length() - 1);
-                    if (again.spoken.length() == 0) svc.say("끝났어요.");
+                    else if (appended) {
+                        JSONArray last = messages.getJSONObject(messages.length() - 1).getJSONArray("content");
+                        last.remove(last.length() - 1);
+                    } else messages.remove(messages.length() - 1);
+                    if (again.spoken.length() == 0)
+                        svc.say(english ? "끝났어요." : "잘 못 알아들었어요. 한 번만 다시 말씀해 주세요.");
                     st.spoken.append(again.spoken);
                 }
                 RunLog.add("💬 " + st.spoken.toString().trim());
