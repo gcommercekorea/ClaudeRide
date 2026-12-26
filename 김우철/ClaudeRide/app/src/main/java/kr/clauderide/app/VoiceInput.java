@@ -78,9 +78,10 @@ final class VoiceInput {
     /** Phrase endings that mean "I'm not done yet". */
     private static final Pattern UNFINISHED = Pattern.compile(
             "(고|서|면|는데|은데|인데|니까|지만|거나|하고|랑|이랑|와|과|를|을|에|에서|로|으로|의|도|그리고|그래서|그러면|근데|그다음|다음에|음|어|저기|그)[\\s,.]*$");
-    // User asked for 2–3 s before the turn ends (0.9 s cut them off mid-thought).
+    // User asked for 2–3 s before the turn ends (0.9 s cut them off mid-thought), then a bit more when the
+    // phrase sounds unfinished (they often pause and continue).
     private static final long WAIT_FINISHED_MS = 2000;
-    private static final long WAIT_UNFINISHED_MS = 3000;
+    private static final long WAIT_UNFINISHED_MS = 3500;
 
     private final Context ctx;
     private final Handler main;
