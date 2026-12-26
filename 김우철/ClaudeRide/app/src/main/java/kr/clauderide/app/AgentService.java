@@ -133,6 +133,7 @@ public class AgentService extends AccessibilityService {
     }
 
     public String openUrl(String url) {
+        lastClaudeAction = android.os.SystemClock.uptimeMillis();
         if (cursor != null) cursor.label("링크 열기");
         try {
             Intent i = new Intent(Intent.ACTION_VIEW, android.net.Uri.parse(url));
@@ -339,6 +340,10 @@ public class AgentService extends AccessibilityService {
     private boolean musicAtSessionStart;
     private volatile boolean musicStartedInSession;
     private long musicSince;
+    /** Last time Claude touched the phone (tap/swipe, open_app, open_url, key). Music counts as "Claude played it"
+     *  only if it started within a few seconds after that; music from elsewhere doesn't end the conversation. */
+    private volatile long lastClaudeAction;
+    private static final long CLAUDE_PLAY_WINDOW_MS = 12_000;
 
     /** Moves the small orange icon (tool move_icon). Any thread. */
     public String moveIcon(String where) {
@@ -377,8 +382,11 @@ public class AgentService extends AccessibilityService {
             boolean playing = prefs().getBoolean(KEY_MEDIA_PAUSE, true) && musicPlaying();
             if (!playing) musicSince = 0;
             else if (musicSince == 0) musicSince = now;
-            if (sessionActive && playing && !musicAtSessionStart && !musicStartedInSession) {
-                // Music started during the conversation (e.g. Claude played a song). Remember it at the first
+            long act = lastClaudeAction;
+            boolean claudeStartedIt = act > 0 && musicSince >= act - 1500 && musicSince - act <= CLAUDE_PLAY_WINDOW_MS;
+            if (sessionActive && playing && !musicAtSessionStart && !musicStartedInSession && claudeStartedIt) {
+                // Music started right after Claude's own action (Claude played a song). Music from elsewhere
+                // keeps the conversation and listening going (the user asked for this). Remember it at the first
                 // sight: the recognizer restarts often and takes the audio focus, pausing the video again, so the
                 // music may never stay on for 2 seconds in a row (the session then never ended).
                 musicStartedInSession = true;
@@ -819,6 +827,7 @@ public class AgentService extends AccessibilityService {
         GestureDescription g = new GestureDescription.Builder()
                 .addStroke(new GestureDescription.StrokeDescription(path, 0, durationMs))
                 .build();
+        lastClaudeAction = android.os.SystemClock.uptimeMillis();
         CountDownLatch done = new CountDownLatch(1);
         AtomicBoolean ok = new AtomicBoolean(false);
         if (overlay != null) {
@@ -1121,6 +1130,7 @@ public class AgentService extends AccessibilityService {
     }
 
     public String pressKey(String key) throws InterruptedException {
+        lastClaudeAction = android.os.SystemClock.uptimeMillis();
         if (cursor != null) {
             switch (key) {
                 case "back": cursor.label("◀ 뒤로"); break;
@@ -1153,6 +1163,7 @@ public class AgentService extends AccessibilityService {
     }
 
     public String openApp(String name) {
+        lastClaudeAction = android.os.SystemClock.uptimeMillis();
         if (cursor != null) cursor.label("앱 열기: " + shorten(name, 20));
         PackageManager pm = getPackageManager();
         Intent q = new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER);
