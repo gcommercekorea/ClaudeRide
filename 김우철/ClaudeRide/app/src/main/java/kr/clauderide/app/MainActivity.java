@@ -425,11 +425,11 @@ public class MainActivity extends Activity {
 
         // ⑥ Update
         LinearLayout upd = card(root, "6", "업데이트", null);
-        String installed = "?";
-        try { installed = getPackageManager().getPackageInfo(getPackageName(), 0).versionName; } catch (Exception ignored) { }
-        updateState = text("현재 버전 " + installed, 14.5f, INK, false);
+        Updater.rememberInstalled(this);
+        updateState = text(Updater.currentText(this), 14.5f, INK, false);
         upd.addView(updateState, wide(8));
         updateButton = button(upd, "업데이트 확인", false, v -> onUpdateButton());
+        upd.addView(text(Updater.earlierText(this), 12.5f, SUB, false), wide(8));
 
         // ⑦ Log and error report
         LinearLayout logCard = card(root, "7", "실행 기록 · 오류 보고",
@@ -538,7 +538,7 @@ public class MainActivity extends Activity {
             updateButton.setTextColor(Color.WHITE);
             updateButton.setBackground(rounded(ACCENT, 14, 0, 0));
         } else if (asked) {
-            updateState.setText("최신 버전이에요 ✓");
+            updateState.setText("최신 버전이에요 ✓\n" + Updater.currentText(this));
         }
     }
 

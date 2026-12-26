@@ -202,7 +202,8 @@ public class Agent implements Runnable {
                 svc.endSession(null);
                 return;
             }
-            system = SYSTEM + loadGuidelines();
+            Updater.rememberInstalled(svc);
+            system = SYSTEM + Updater.historyForClaude(svc) + loadGuidelines();
             ClaudeClient client = new ClaudeClient(key, model);
             client.setStatusListener(s -> svc.status(s));
             JSONArray toolset = tools(true), legacy = tools(false);
