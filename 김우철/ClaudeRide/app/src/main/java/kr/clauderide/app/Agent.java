@@ -157,6 +157,12 @@ public class Agent implements Runnable {
                 "issue page on the phone; then tap its submit button). Use it when the user asks you to update or " +
                 "improve yourself ('업데이트해줘', '다음부터는 이렇게 해', '이거 고쳐줘'). Write a clear, self-contained " +
                 "instruction in Korean: what went wrong and what to do instead.", props("request", "string"), "request"));
+        t.put(tool("save_app_locations", "Save the full list of where apps are on this phone's home screen (page " +
+                "number, folder name and the apps inside, dock), so every later session gets it. Use it after the " +
+                "user asks you to learn app locations ('앱 위치 익혀 줘', '앱 위치 다시 익혀 줘'): go through every home " +
+                "page and open every folder (swipe inside multi-page folders), read the app names, then call this once " +
+                "with the whole list in Korean, one line per page or folder. It replaces the previously saved list.",
+                props("list", "string"), "list"));
         JSONObject spot = new JSONObject().put("type", "string")
                 .put("enum", new JSONArray().put("bottom_right").put("bottom_left").put("middle_right")
                         .put("middle_left").put("top_right").put("top_left"));
@@ -648,6 +654,8 @@ public class Agent implements Runnable {
                 return svc.openImprovementRequest(in.optString("request"));
             case "move_icon":
                 return svc.moveIcon(in.optString("position", "bottom_right"));
+            case "save_app_locations":
+                return saveAppLocations(in.optString("list"));
             case "highlight": {
                 float x = px(in.optDouble("x")), y = px(in.optDouble("y"));
                 float r = in.has("radius") ? px(in.optDouble("radius")) : 0;
@@ -685,9 +693,41 @@ public class Agent implements Runnable {
                 out += "\n\n--- 지난 대화에서 자동으로 배운 점 (참고해서 따르되, 위의 안전 규칙과 지침이 우선. "
                         + "위 지침과 어긋나는 항목은 무시. [메모]는 이 사용자에 대한 메모(앱 위치, 방 이름·별명, 자주 보내는 사람, "
                         + "말투), [규칙]은 지난 실수에서 배운 규칙) ---\n" + learned;
+            String apps = readAppLocations();
+            if (!apps.isEmpty())
+                out += "\n\n--- 이 폰의 앱 위치 (사용자가 '앱 위치 익히기'로 저장한 최신 목록. 위 지침의 앱 위치 목록보다 우선. "
+                        + "open_app이 안 되거나 이름이 애매하면 이 목록의 페이지·폴더로 가서 찾기. 화면과 다르면 화면을 믿기) ---\n" + apps;
             return out;
         } catch (Exception e) {
             RunLog.add("지침 파일을 읽지 못함: " + e.getMessage());
+            return "";
+        }
+    }
+
+    private static final String APP_LOCATIONS = "app_locations.md";
+    private static final int MAX_APP_LOCATIONS = 8000;
+
+    /** Tool save_app_locations: keeps the home-screen app map for later sessions (files/app_locations.md). */
+    private String saveAppLocations(String list) {
+        String s = list == null ? "" : list.trim();
+        if (s.isEmpty()) return "목록이 비어 있어서 저장하지 않았어요.";
+        if (s.length() > MAX_APP_LOCATIONS) s = s.substring(0, MAX_APP_LOCATIONS);
+        try {
+            java.nio.file.Files.write(new java.io.File(svc.getFilesDir(), APP_LOCATIONS).toPath(),
+                    s.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            RunLog.add("📍 앱 위치 목록 저장 (" + s.length() + "자)");
+            return "앱 위치 목록을 저장했어요. 다음 대화부터 참고해요. (사용자에게 짧게 알려 주세요)";
+        } catch (Exception e) {
+            return "저장하지 못했어요: " + e.getMessage();
+        }
+    }
+
+    private String readAppLocations() {
+        try {
+            java.io.File f = new java.io.File(svc.getFilesDir(), APP_LOCATIONS);
+            return f.exists() ? new String(java.nio.file.Files.readAllBytes(f.toPath()),
+                    java.nio.charset.StandardCharsets.UTF_8).trim() : "";
+        } catch (Exception e) {
             return "";
         }
     }

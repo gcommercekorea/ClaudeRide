@@ -242,7 +242,8 @@ public class AgentService extends AccessibilityService {
     /** Ways speech recognition may write "클로드". */
     private static final String[] WAKE_WORDS = {"클로드", "클라우드", "글로드", "크로드", "클로두", "클로브", "크로브", "끌로드", "클로바", "claude"};
     private static final String[] STOP_WORDS = {"멈춰", "멈춤", "그만해", "그만", "정지", "스톱", "취소"};
-    private static final String[] END_WORDS = {"대화끝", "대화종료", "끝내자", "끝낼게", "그만하자", "수고했어", "됐어고마워", "이제됐어"};
+    private static final String[] END_WORDS = {"대화끝", "대화종료", "끝내자", "끝낼게", "그만하자", "수고했어", "됐어고마워", "이제됐어",
+            "통화종료하자", "통화끝내자", "통화정리하자", "이제끊자", "이만끊자", "끊을게"};
     private static final String[] MIC_OFF_WORDS = {"듣기꺼", "듣기종료", "듣기그만", "마이크꺼"};
 
     private VoiceInput voice;
