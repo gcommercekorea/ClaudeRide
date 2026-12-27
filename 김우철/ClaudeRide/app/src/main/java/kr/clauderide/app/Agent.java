@@ -280,6 +280,8 @@ public class Agent implements Runnable {
         final StringBuilder dropped = new StringBuilder(); // English sentences that were not spoken
     }
 
+    /** "틀었어요", "재생했어요"... (but not "못 틀었어요" or a question). */
+    private static final Pattern PLAYED = Pattern.compile("(?<!못 |안 |못|안)(틀었|틀어 ?드렸|틀어 ?놨|틀어 ?놓았|재생했|재생하고 있|나오고 있)[^?？]*$");
     private static final Pattern SENTENCE_END = Pattern.compile("[.!?。？！…]\\s|[.!?。？！…]$|\\n");
 
     /** Runs one user turn: Claude acts and talks until it answers without a tool call. Returns owed tool results. */
@@ -363,6 +365,7 @@ public class Agent implements Runnable {
                 }
                 RunLog.add("💬 " + st.spoken.toString().trim());
                 transcript.add("비서: " + st.spoken.toString().trim());
+                if (PLAYED.matcher(st.spoken).find()) svc.claudeSaysItPlayed(); // end the session even if no sound is detected
                 return new JSONArray(); // turn finished: Claude answered
             }
             JSONArray next = st.results;

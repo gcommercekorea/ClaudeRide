@@ -377,6 +377,25 @@ public class AgentService extends AccessibilityService {
         return android.os.SystemClock.uptimeMillis() - lastSpeechEnd > 1500;
     }
 
+    /**
+     * Called when Claude's turn ends with an answer like "틀었어요": Claude says it started a song/video. The sound
+     * may not be detected (our own voice hides it, and the recognizer takes the audio focus and pauses the video),
+     * so trust the answer when Claude just acted in a media app: mediaGuard then ends the conversation once
+     * Claude has finished speaking, and listening stops so it won't pause the music.
+     */
+    void claudeSaysItPlayed() {
+        if (!sessionActive || musicStartedInSession || !prefs().getBoolean(KEY_MEDIA_PAUSE, true)) return;
+        long act = lastClaudeAction;
+        if (act <= 0 || android.os.SystemClock.uptimeMillis() - act > 60_000) return;
+        String app = foregroundApp().toLowerCase(java.util.Locale.ROOT);
+        if (!(app.contains("youtube") || app.contains("music") || app.contains("melon") || app.contains("genie")
+                || app.contains("flo") || app.contains("bugs") || app.contains("spotify") || app.contains("vibe")
+                || app.contains("podcast") || app.contains("video"))) return;
+        musicStartedInSession = true;
+        RunLog.add("🎵 '틀었어요' 답 + " + app + " 화면 → 말이 끝나면 대화를 끝내요");
+        if (main != null) main.post(() -> { if (voice != null) voice.recheckGate(); });
+    }
+
     private final Runnable mediaGuard = new Runnable() {
         @Override public void run() {
             long now = android.os.SystemClock.uptimeMillis();
