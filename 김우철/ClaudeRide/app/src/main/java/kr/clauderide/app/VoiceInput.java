@@ -146,7 +146,13 @@ final class VoiceInput {
     }
 
     void start() {
-        if (running) return;
+        if (running) {
+            // Already listening (e.g. for "클로드") and a conversation opens: make sure the recognizer is really
+            // alive, and don't wait up to 2 s for a held-off restart.
+            if (heldOff) schedule(50);
+            else checkStalled();
+            return;
+        }
         if (!SpeechRecognizer.isRecognitionAvailable(ctx)) {
             listener.onFatal("이 폰에서 음성 인식을 쓸 수 없어요");
             return;
@@ -154,11 +160,36 @@ final class VoiceInput {
         running = true;
         errorStreak = 0;
         listenNow();
+        main.removeCallbacks(watchdog);
+        main.postDelayed(watchdog, 3000);
+    }
+
+    // Watchdog: the recognizer sometimes stops calling back without an error (no level, no result), leaving
+    // "active" stuck so nothing is ever heard again (the user talked and the app did not react at all).
+    private static final long STALL_MS = 8000;
+    private long lastSign; // last callback from the recognizer
+
+    private final Runnable watchdog = new Runnable() {
+        @Override public void run() {
+            if (!running) return;
+            checkStalled();
+            main.postDelayed(this, 3000);
+        }
+    };
+
+    private void checkStalled() {
+        if (!running || !active || paused) return;
+        long quiet = SystemClock.uptimeMillis() - lastSign;
+        if (quiet < STALL_MS) return;
+        RunLog.add("🎤 음성 인식이 " + (quiet / 1000) + "초 동안 응답 없음 → 다시 시작");
+        resetRecognizer();
+        schedule(100);
     }
 
     void stop() {
         running = false;
         unmuteNow();
+        main.removeCallbacks(watchdog);
         main.removeCallbacks(restart);
         main.removeCallbacks(flush);
         pending.setLength(0);
@@ -265,6 +296,7 @@ final class VoiceInput {
             recognizer.startListening(i);
             active = true;
             startedAt = SystemClock.uptimeMillis();
+            lastSign = startedAt;
         } catch (Exception e) {
             resetRecognizer();
             schedule(1000);
@@ -308,17 +340,22 @@ final class VoiceInput {
 
     private final RecognitionListener callbacks = new RecognitionListener() {
         @Override public void onReadyForSpeech(Bundle b) {
+            lastSign = SystemClock.uptimeMillis();
             errorStreak = 0;
             main.removeCallbacks(unmute);
             main.postDelayed(unmute, 350); // the start sound has played (silently) by now
         }
-        @Override public void onBeginningOfSpeech() { }
-        @Override public void onRmsChanged(float v) { listener.onLevel(v); }
-        @Override public void onBufferReceived(byte[] b) { }
-        @Override public void onEndOfSpeech() { }
-        @Override public void onEvent(int t, Bundle b) { }
+        @Override public void onBeginningOfSpeech() { lastSign = SystemClock.uptimeMillis(); }
+        @Override public void onRmsChanged(float v) {
+            lastSign = SystemClock.uptimeMillis();
+            listener.onLevel(v);
+        }
+        @Override public void onBufferReceived(byte[] b) { lastSign = SystemClock.uptimeMillis(); }
+        @Override public void onEndOfSpeech() { lastSign = SystemClock.uptimeMillis(); }
+        @Override public void onEvent(int t, Bundle b) { lastSign = SystemClock.uptimeMillis(); }
 
         @Override public void onPartialResults(Bundle b) {
+            lastSign = SystemClock.uptimeMillis();
             String p = first(b);
             if (p == null || p.trim().isEmpty() || isEcho(p)) return;
             if (appSpeaking()) listener.onBargeIn();
@@ -329,6 +366,7 @@ final class VoiceInput {
         }
 
         @Override public void onSegmentResults(Bundle b) {
+            lastSign = SystemClock.uptimeMillis();
             heardPhrase(first(b));
         }
 
@@ -380,6 +418,7 @@ final class VoiceInput {
                     break;
             }
             errorStreak++;
+            if (errorStreak == 3) RunLog.add("🎤 음성 인식 오류가 계속됨 (오류 " + error + ")");
             schedule(Math.min(5000, 300L * errorStreak));
         }
     };
