@@ -170,6 +170,11 @@ public class Agent implements Runnable {
                 "Use it when the user says they can't see the icon or asks to move it ('아이콘 오른쪽 아래로 옮겨 줘'). " +
                 "Screenshots never show the icon, so don't look for it on the screen.",
                 new JSONObject().put("position", spot), "position"));
+        t.put(tool("end_session", "End this voice conversation and stop listening, like hanging up. Use it when the " +
+                "user wants to finish ('통화 종료하자', '통화 정리하자', '대화 끝내자', '그만하자', '이제 끊자', '끊어'; speech " +
+                "recognition may write '대화' as '통화'). Call it, then say one short goodbye in Korean (e.g. '네, 종료할게요') " +
+                "and call no more tools; the session closes after that line is spoken. Never ask the user to press the stop button.",
+                new JSONObject()));
         t.put(tool("highlight", "Draw a circle on the screen around (x, y) to show the user something, with an " +
                 "optional short label.", props("x", "integer", "y", "integer", "radius", "integer", "label", "string"),
                 "x", "y"));
@@ -660,6 +665,9 @@ public class Agent implements Runnable {
                 return svc.moveIcon(in.optString("position", "bottom_right"));
             case "save_app_locations":
                 return saveAppLocations(in.optString("list"));
+            case "end_session":
+                svc.endSessionWhenQuiet();
+                return "대화를 끝내요. 짧은 한국어 인사 한 문장만 하고 도구는 더 부르지 마세요.";
             case "highlight": {
                 float x = px(in.optDouble("x")), y = px(in.optDouble("y"));
                 float r = in.has("radius") ? px(in.optDouble("radius")) : 0;

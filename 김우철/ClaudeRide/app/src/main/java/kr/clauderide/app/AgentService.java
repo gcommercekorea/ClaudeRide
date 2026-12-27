@@ -243,7 +243,7 @@ public class AgentService extends AccessibilityService {
     private static final String[] WAKE_WORDS = {"클로드", "클라우드", "글로드", "크로드", "클로두", "클로브", "크로브", "끌로드", "클로바", "claude"};
     private static final String[] STOP_WORDS = {"멈춰", "멈춤", "그만해", "그만", "정지", "스톱", "취소"};
     private static final String[] END_WORDS = {"대화끝", "대화종료", "끝내자", "끝낼게", "그만하자", "수고했어", "됐어고마워", "이제됐어",
-            "통화종료하자", "통화끝내자", "통화정리하자", "이제끊자", "이만끊자", "끊을게"};
+            "통화종료하자", "통화끝내자", "통화정리하자", "이제끊자", "이만끊자", "끊을게", "대화정리하자", "대화마치자", "통화마치자"};
     private static final String[] MIC_OFF_WORDS = {"듣기꺼", "듣기종료", "듣기그만", "마이크꺼"};
 
     private VoiceInput voice;
@@ -321,6 +321,27 @@ public class AgentService extends AccessibilityService {
     }
 
     private static final String MSG_ENDED = "대화를 마쳤어요";
+
+    /**
+     * Tool end_session: the user said "통화 종료하자", "끊어"... Ends the session as soon as Claude has finished its
+     * turn and its goodbye has been spoken (at most ~15 s), so the user never has to press the stop button.
+     */
+    void endSessionWhenQuiet() {
+        final long deadline = android.os.SystemClock.uptimeMillis() + 15_000;
+        main.postDelayed(new Runnable() {
+            int quietChecks; // quiet twice in a row: the goodbye may take a moment to start speaking
+            @Override public void run() {
+                if (!sessionActive) return;
+                Agent a = agent;
+                boolean quiet = (a == null || !a.isBusy()) && (tts == null || !tts.isSpeaking());
+                quietChecks = quiet ? quietChecks + 1 : 0;
+                if (quietChecks >= 2 || android.os.SystemClock.uptimeMillis() > deadline) {
+                    RunLog.add("👋 말로 대화 종료 (end_session)");
+                    endSession(null);
+                } else main.postDelayed(this, 300);
+            }
+        }, 300);
+    }
 
     public void toggleSession() {
         if (sessionActive) endSession("대화를 마쳤어요");
