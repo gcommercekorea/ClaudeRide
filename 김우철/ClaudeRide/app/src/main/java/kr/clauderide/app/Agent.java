@@ -209,6 +209,7 @@ public class Agent implements Runnable {
                 return;
             }
             Updater.rememberInstalled(svc);
+            model = ModelPicker.resolve(svc, key, model); // same family, newest version (e.g. Opus 5.5 → 5.6)
             system = SYSTEM + Updater.historyForClaude(svc) + loadGuidelines();
             ClaudeClient client = new ClaudeClient(key, model);
             client.setStatusListener(s -> svc.status(s));

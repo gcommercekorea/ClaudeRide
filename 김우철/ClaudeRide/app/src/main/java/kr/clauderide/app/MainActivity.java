@@ -44,8 +44,8 @@ public class MainActivity extends Activity {
 
     private static final String[][] MODELS = {
             {"claude-haiku-5-5", "Haiku 5.5", "추천 · 가장 빠르고 저렴해요"},
-            {"claude-sonnet-5-5", "Sonnet 5.5", "조금 느리지만 더 정확해요"},
-            {"claude-opus-5-5", "Opus 5.5", "가장 똑똑하지만 비싸요"},
+            {"claude-sonnet-5-6", "Sonnet 5.6", "조금 느리지만 더 정확해요"},
+            {"claude-opus-5-6", "Opus 5.6", "가장 똑똑하지만 비싸요"},
     };
     private static final int REQ_MIC = 2, REQ_FIX_SPEECH = 3;
     private EditText fixBox;
@@ -351,7 +351,8 @@ public class MainActivity extends Activity {
         });
 
         // ④ Model
-        LinearLayout modelCard = card(root, "4", "모델", "Claude의 어떤 버전을 쓸지 골라요.");
+        LinearLayout modelCard = card(root, "4", "모델",
+                "Claude의 어떤 버전을 쓸지 골라요. 새 버전(예: 5.6 → 5.7)이 나오면 대화 시작 때 자동으로 최신 버전을 써요.");
         RadioGroup group = new RadioGroup(this);
         String current = prefs.getString(KEY_MODEL, DEFAULT_MODEL);
         for (int i = 0; i < MODELS.length; i++) {
@@ -363,7 +364,9 @@ public class MainActivity extends Activity {
             r.setButtonTintList(ColorStateList.valueOf(ACCENT));
             r.setPadding(dp(6), dp(10), dp(6), dp(10));
             group.addView(r);
-            if (MODELS[i][0].equals(current)) r.setChecked(true);
+            String fam = ModelPicker.family(MODELS[i][0]);
+            if (MODELS[i][0].equals(current) || (fam != null && fam.equals(ModelPicker.family(current))))
+                r.setChecked(true);
         }
         group.setOnCheckedChangeListener((g, id) -> prefs.edit().putString(KEY_MODEL, MODELS[id - 1000][0]).apply());
         modelCard.addView(group, wide(6));
