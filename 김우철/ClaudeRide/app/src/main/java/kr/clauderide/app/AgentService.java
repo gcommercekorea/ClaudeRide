@@ -1256,6 +1256,7 @@ public class AgentService extends AccessibilityService {
             {"스마트스토어", "스마트스토어센터"},
             {"카톡", "카카오톡"},
             {"유튜브", "youtube"},
+            {"농협은행", "nh스마트뱅킹"},
     };
 
     private static String norm(String s) {
