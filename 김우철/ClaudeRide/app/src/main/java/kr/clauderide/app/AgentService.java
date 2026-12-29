@@ -58,7 +58,7 @@ public class AgentService extends AccessibilityService {
     private WindowManager wm;
     private AssistantOverlay overlay;
     private volatile String lastStatus = "";
-    private TextToSpeech tts;
+    private volatile TextToSpeech tts;
     private CursorOverlay cursor;
     private volatile Agent agent;
 
@@ -67,18 +67,7 @@ public class AgentService extends AccessibilityService {
         super.onServiceConnected();
         instance = this;
         main = new Handler(Looper.getMainLooper());
-        tts = new TextToSpeech(this, s -> {
-            if (s == TextToSpeech.SUCCESS) tts.setLanguage(Locale.KOREAN);
-        });
-        // Tell the microphone what we are saying, so our own voice is not taken as the user's.
-        tts.setOnUtteranceProgressListener(new UtteranceProgressListener() {
-            @Override public void onStart(String id) { main.post(() -> onSpeechStart(id)); }
-            @Override public void onDone(String id) { main.postDelayed(AgentService.this::onSpeechEnd, 200); }
-            @Override public void onError(String id) { main.postDelayed(AgentService.this::onSpeechEnd, 200); }
-            @Override public void onStop(String id, boolean interrupted) {
-                main.postDelayed(AgentService.this::onSpeechEnd, 200);
-            }
-        });
+        initTts();
         voice = new VoiceInput(this, main, voiceListener);
         // Also hold off inside a session once Claude started music: the recognizer would otherwise pause it.
         voice.setGate(this::holdOffListening);
@@ -627,11 +616,81 @@ public class AgentService extends AccessibilityService {
         if (overlay != null) overlay.showOrb(text, 3500);
     }
 
+    /** 0 = starting, 1 = ready, -1 = failed (recreated on the next speak). */
+    private volatile int ttsState;
+    /** Sentences said before the voice engine was ready: spoken as soon as it is (they used to be dropped). */
+    private final java.util.List<String> pendingSpeech = new java.util.ArrayList<>();
+
+    /**
+     * Creates the voice (TTS). The assistant sometimes said nothing at all: sentences sent before the engine
+     * finished starting were dropped, and a failed/dead engine was never started again.
+     */
+    private void initTts() {
+        ttsState = 0;
+        final TextToSpeech[] holder = new TextToSpeech[1];
+        holder[0] = new TextToSpeech(this, s -> {
+            TextToSpeech t = holder[0];
+            if (t != null && t != tts) return; // an older engine that was replaced
+            if (s != TextToSpeech.SUCCESS || t == null) { // (a failure can be reported inside the constructor)
+                ttsState = -1;
+                RunLog.add("🔇 목소리(TTS) 준비 실패 (" + s + ") → 다음 말할 때 다시 시작");
+                return;
+            }
+            int r = t.setLanguage(Locale.KOREAN);
+            if (r == TextToSpeech.LANG_MISSING_DATA || r == TextToSpeech.LANG_NOT_SUPPORTED)
+                RunLog.add("🔇 TTS에 한국어 음성이 없어요 (" + r + ") · 설정 > 텍스트 음성 변환에서 한국어를 받아 주세요");
+            ttsState = 1;
+            java.util.List<String> waiting;
+            synchronized (pendingSpeech) {
+                waiting = new java.util.ArrayList<>(pendingSpeech);
+                pendingSpeech.clear();
+            }
+            for (String w : waiting) speak(w);
+        });
+        tts = holder[0];
+        // Tell the microphone what we are saying, so our own voice is not taken as the user's.
+        tts.setOnUtteranceProgressListener(new UtteranceProgressListener() {
+            @Override public void onStart(String id) { main.post(() -> onSpeechStart(id)); }
+            @Override public void onDone(String id) { main.postDelayed(AgentService.this::onSpeechEnd, 200); }
+            @Override public void onError(String id) {
+                RunLog.add("🔇 말하기 오류 (TTS)");
+                main.postDelayed(AgentService.this::onSpeechEnd, 200);
+            }
+            @Override public void onStop(String id, boolean interrupted) {
+                main.postDelayed(AgentService.this::onSpeechEnd, 200);
+            }
+        });
+    }
+
     public void speak(String text) {
-        if (tts == null || text == null || text.isEmpty()) return;
+        if (text == null || text.isEmpty()) return;
+        if (tts == null || ttsState != 1) {
+            synchronized (pendingSpeech) {
+                if (pendingSpeech.size() < 5) pendingSpeech.add(text);
+            }
+            if ((tts == null || ttsState == -1) && main != null) {
+                main.post(() -> {
+                    if (tts != null && ttsState != -1) return;
+                    if (tts != null) try { tts.shutdown(); } catch (Exception ignored) { }
+                    initTts();
+                });
+            }
+            return;
+        }
         String id = "c" + System.nanoTime();
         utterances.put(id, text);
-        tts.speak(text, TextToSpeech.QUEUE_ADD, null, id);
+        if (tts.speak(text, TextToSpeech.QUEUE_ADD, null, id) != TextToSpeech.SUCCESS) {
+            // The engine died (updated, killed...): start it again and say this once it is ready.
+            utterances.remove(id);
+            RunLog.add("🔇 말하기 실패 → 목소리 다시 시작");
+            ttsState = -1;
+            synchronized (pendingSpeech) { pendingSpeech.add(text); }
+            if (main != null) main.post(() -> {
+                if (ttsState != -1) return;
+                try { tts.shutdown(); } catch (Exception ignored) { }
+                initTts();
+            });
+        }
     }
 
     private void onSpeechStart(String id) {
