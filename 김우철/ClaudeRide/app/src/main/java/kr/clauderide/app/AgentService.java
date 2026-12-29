@@ -1316,6 +1316,7 @@ public class AgentService extends AccessibilityService {
             {"카톡", "카카오톡"},
             {"유튜브", "youtube"},
             {"농협은행", "nh스마트뱅킹"},
+            {"기업은행", "i-onebank기업"},
     };
 
     private static String norm(String s) {
