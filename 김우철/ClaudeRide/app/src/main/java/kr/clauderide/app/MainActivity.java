@@ -2,6 +2,7 @@ package kr.clauderide.app;
 
 import android.Manifest;
 import android.app.Activity;
+import android.app.AlertDialog;
 import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.Intent;
@@ -58,6 +59,7 @@ public class MainActivity extends Activity {
 
     private SharedPreferences prefs;
     private TextView readiness, serviceChip, micChip, keyChip, ghChip, usage, updateState, logView, learnedView;
+    private LinearLayout historyList;
     private View serviceButton, micButton;
     private EditText keyBox, commandBox, ghBox;
     private TextView updateButton;
@@ -475,6 +477,22 @@ public class MainActivity extends Activity {
         });
         link(learnCard, "배운 것 모두 지우기", BAD, v -> { SessionLearner.clear(this); refresh(); });
 
+        // ⑨ Conversation history (on this phone only)
+        LinearLayout historyCard = card(root, "9", "대화 기록",
+                "나눈 말과 한 일의 요약을 날짜(KST)별로 이 폰에만 저장해요. 다음 대화에서 \"아까 하던 거 이어서 해 줘\"라고 하면 이어서 해요. "
+                        + "비밀번호·계좌번호·금액 같은 숫자는 가리고, GitHub 등 밖으로 올리지 않아요. 30일 지난 기록은 자동으로 지워져요.");
+        toggle(historyCard, "대화 기록 저장하기", "끝날 때 요약용 짧은 API 호출이 한 번 더 있어요",
+                prefs.getBoolean(ConversationLog.KEY_SAVE, true),
+                (b, on) -> prefs.edit().putBoolean(ConversationLog.KEY_SAVE, on).apply());
+        historyList = new LinearLayout(this);
+        historyList.setOrientation(LinearLayout.VERTICAL);
+        historyCard.addView(historyList, wide(8));
+        link(historyCard, "대화 기록 모두 지우기", BAD, v -> new AlertDialog.Builder(this)
+                .setMessage("저장된 대화 기록을 모두 지울까요?")
+                .setPositiveButton("모두 지우기", (d, w) -> { ConversationLog.clearAll(this); refresh(); })
+                .setNegativeButton("취소", null)
+                .show());
+
         TextView foot = text("실행하는 동안 화면 캡처가 Claude API로 전송되고, 쓴 만큼 API 크레딧이 빠져요.", 12, SUB, false);
         foot.setGravity(Gravity.CENTER);
         root.addView(foot, wide(18));
@@ -747,6 +765,36 @@ public class MainActivity extends Activity {
         String notes = SessionLearner.notes(this);
         learnedView.setText(notes.isEmpty() ? "아직 없어요. 대화를 한 번 끝내면 여기에 쌓여요." : notes);
         learnedView.setTextColor(notes.isEmpty() ? SUB : INK);
+        refreshHistory();
+    }
+
+    /** One row per day in ⑨; tapping a day shows it with "이 날 지우기". */
+    private void refreshHistory() {
+        if (historyList == null) return;
+        historyList.removeAllViews();
+        java.util.List<String> days = ConversationLog.days(this);
+        if (days.isEmpty()) {
+            historyList.addView(text("아직 없어요. 대화를 한 번 끝내면 여기에 쌓여요.", 14, SUB, false), wide(4));
+            return;
+        }
+        for (String day : days) {
+            link(historyList, "📅 " + day + " · 대화 " + ConversationLog.sessionCount(this, day) + "개  ›", ACCENT_DARK,
+                    v -> showHistoryDay(day));
+        }
+    }
+
+    private void showHistoryDay(String day) {
+        String body = ConversationLog.day(this, day);
+        new AlertDialog.Builder(this)
+                .setTitle(day + " (KST)")
+                .setMessage(body.isEmpty() ? "(기록이 없어요)" : body)
+                .setPositiveButton("닫기", null)
+                .setNegativeButton("이 날 지우기", (d, w) -> {
+                    ConversationLog.deleteDay(this, day);
+                    Toast.makeText(this, day + " 기록을 지웠어요", Toast.LENGTH_SHORT).show();
+                    refresh();
+                })
+                .show();
     }
 
     @Override

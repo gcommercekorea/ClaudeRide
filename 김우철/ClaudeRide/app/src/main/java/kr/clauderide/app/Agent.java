@@ -267,6 +267,14 @@ public class Agent implements Runnable {
             // Learn from this session for the next one (in the background, no user action needed).
             if (svc.getSharedPreferences(MainActivity.PREFS, 0).getBoolean(KEY_AUTO_LEARN, true))
                 SessionLearner.learnAsync(svc, key, model, transcript);
+            // On-phone conversation history (never sent to GitHub), so the next session can continue.
+            if (svc.getSharedPreferences(MainActivity.PREFS, 0).getBoolean(ConversationLog.KEY_SAVE, true)) {
+                try {
+                    ConversationLog.save(svc, key, model, transcript);
+                } catch (Exception e) {
+                    RunLog.add("🗂 대화 기록 저장 실패: " + e.getMessage());
+                }
+            }
         }
     }
 
@@ -709,6 +717,8 @@ public class Agent implements Runnable {
             if (!apps.isEmpty())
                 out += "\n\n--- 이 폰의 앱 위치 (사용자가 '앱 위치 익히기'로 저장한 최신 목록. 위 지침의 앱 위치 목록보다 우선. "
                         + "open_app이 안 되거나 이름이 애매하면 이 목록의 페이지·폴더로 가서 찾기. 화면과 다르면 화면을 믿기) ---\n" + apps;
+            if (svc.getSharedPreferences(MainActivity.PREFS, 0).getBoolean(ConversationLog.KEY_SAVE, true))
+                out += ConversationLog.forClaude(svc);
             return out;
         } catch (Exception e) {
             RunLog.add("지침 파일을 읽지 못함: " + e.getMessage());
