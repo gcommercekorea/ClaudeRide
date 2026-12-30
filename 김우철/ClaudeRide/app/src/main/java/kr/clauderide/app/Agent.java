@@ -114,7 +114,8 @@ public class Agent implements Runnable {
             "the user clearly asked for that exact action in this session. Sending a message is fine when they asked " +
             "to send it to that person or room.\n" +
             "- If a risky step was not clearly asked for, ask the user first (one short question). Never type " +
-            "passwords or verification codes.\n" +
+            "passwords or verification codes. When the user must log in or authenticate themselves, ask once and call " +
+            "wait_for_login instead of ending the turn, then continue the task when the login is done.\n" +
             "- The small orange spark icon, the dark bar at the top, the orange orb and the orange pointer belong to " +
             "this app; ignore them.";
 
@@ -175,6 +176,12 @@ public class Agent implements Runnable {
                 "recognition may write '대화' as '통화'). Call it, then say one short goodbye in Korean (e.g. '네, 종료할게요') " +
                 "and call no more tools; the session closes after that line is spoken. Never ask the user to press the stop button.",
                 new JSONObject()));
+        t.put(tool("wait_for_login", "Wait (inside this turn) while the user logs in or authenticates by themselves " +
+                "(fingerprint, password, certificate) in a bank or payment app. First say one short Korean line asking " +
+                "them to log in, then call this. It returns when the screen changes and settles, when the user speaks, " +
+                "or after 'seconds' (default 90, max 120). Then look at the screen: if the login is done, say '로그인됐네요, " +
+                "이어서 할게요' and continue the task without waiting to be asked; if it is still in progress, call it again.",
+                props("seconds", "integer")));
         t.put(tool("highlight", "Draw a circle on the screen around (x, y) to show the user something, with an " +
                 "optional short label.", props("x", "integer", "y", "integer", "radius", "integer", "label", "string"),
                 "x", "y"));
@@ -528,7 +535,8 @@ public class Agent implements Runnable {
     }
 
     private String checkRepeat(String name, JSONObject in, String result) {
-        if ("wait".equals(name) || "screenshot".equals(name) || "zoom".equals(name) || "highlight".equals(name))
+        if ("wait".equals(name) || "screenshot".equals(name) || "zoom".equals(name) || "highlight".equals(name)
+                || "wait_for_login".equals(name))
             return result;
         String sig = name + in;
         recentActions.add(sig);
@@ -676,6 +684,8 @@ public class Agent implements Runnable {
             case "end_session":
                 svc.endSessionWhenQuiet();
                 return "대화를 끝내요. 짧은 한국어 인사 한 문장만 하고 도구는 더 부르지 마세요.";
+            case "wait_for_login":
+                return waitForLogin(Math.max(10, Math.min(120, in.optInt("seconds", 90))));
             case "highlight": {
                 float x = px(in.optDouble("x")), y = px(in.optDouble("y"));
                 float r = in.has("radius") ? px(in.optDouble("radius")) : 0;
@@ -685,6 +695,28 @@ public class Agent implements Runnable {
             default:
                 return "지원하지 않는 도구예요: " + name;
         }
+    }
+
+    /**
+     * Tool wait_for_login: stays in the turn (so the session doesn't go idle) while the user logs in, and returns
+     * as soon as the screen settles into something different, so Claude notices and continues by itself.
+     */
+    private String waitForLogin(int seconds) throws InterruptedException {
+        String start = svc.describeScreen(scale);
+        long end = android.os.SystemClock.uptimeMillis() + seconds * 1000L;
+        while (!stopped && !cancelTurn && android.os.SystemClock.uptimeMillis() < end) {
+            if (!inbox.isEmpty() || svc.userSpeaking())
+                return "기다리기를 멈췄어요: 사용자가 말을 했어요. 그 말을 듣고 다시 계획하세요.";
+            if (svc.waitForChange(svc.eventCount(), 1000)) {
+                svc.waitForIdle(1500, 5000); // let the login dialog / next page finish drawing
+                if (!svc.describeScreen(scale).equals(start))
+                    return "화면이 바뀌었어요. 스크린샷을 보고, 로그인 창이 사라지고 다음 화면이 나왔으면 '로그인됐네요, 이어서 할게요'라고 "
+                            + "말하고 하던 일을 바로 이어서 하세요. 아직 인증 중이면 말없이 wait_for_login을 다시 부르세요.";
+            }
+        }
+        if (stopped || cancelTurn) return "ok";
+        return "아직 화면이 그대로예요 (" + seconds + "초). 로그인을 기다리고 있다고 짧게 한 번만 알리고 wait_for_login을 다시 부르세요. "
+                + "이미 알렸으면 말없이 다시 부르세요.";
     }
 
     /** Keeps a drag point inside [lo, hi] with a 10% margin, so the finger stays in the scroll area. */
@@ -773,6 +805,7 @@ public class Agent implements Runnable {
             case "open_app": return in.optString("name") + " 여는 중";
             case "open_url": return "링크 여는 중";
             case "wait": return "기다리는 중";
+            case "wait_for_login": return "로그인 기다리는 중";
             default: return "";
         }
     }
