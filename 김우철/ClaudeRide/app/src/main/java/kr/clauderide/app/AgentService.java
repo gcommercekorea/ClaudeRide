@@ -1323,6 +1323,9 @@ public class AgentService extends AccessibilityService {
             {"유튜브", "youtube"},
             {"농협은행", "nh스마트뱅킹"},
             {"기업은행", "i-onebank기업"},
+            // Shinhan Bank: "신한" alone opens 신한카드, so map bank names to the SOL뱅크 label.
+            {"신한은행", "sol뱅크"},
+            {"sol뱅크", "sol뱅크"},
     };
 
     private static String norm(String s) {
