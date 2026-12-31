@@ -166,15 +166,37 @@ final class AssistantOverlay {
     static final String KEY_BUBBLE_X = "bubble_x", KEY_BUBBLE_Y = "bubble_y";
 
     private int defaultBubbleY() {
-        return ctx.getResources().getDisplayMetrics().heightPixels - dp(48) - dp(160);
+        return screenWH()[1] - dp(48) - dp(160);
+    }
+
+    /** Current screen size; on a foldable it changes between the cover and the main screen. */
+    private int[] screenWH() {
+        try {
+            android.graphics.Rect b = wm.getCurrentWindowMetrics().getBounds();
+            if (b.width() > 0 && b.height() > 0) return new int[]{b.width(), b.height()};
+        } catch (Exception ignored) { }
+        android.util.DisplayMetrics m = ctx.getResources().getDisplayMetrics();
+        return new int[]{m.widthPixels, m.heightPixels};
     }
 
     /** Keeps the icon fully on the screen (it could be dragged past an edge and get lost). */
     private void clampBubble() {
-        android.util.DisplayMetrics m = ctx.getResources().getDisplayMetrics();
+        int[] s = screenWH();
         int size = dp(48);
-        bubbleLp.x = Math.max(0, Math.min(m.widthPixels - size, bubbleLp.x));
-        bubbleLp.y = Math.max(dp(24), Math.min(m.heightPixels - size - dp(48), bubbleLp.y));
+        bubbleLp.x = Math.max(0, Math.min(s[0] - size, bubbleLp.x));
+        bubbleLp.y = Math.max(dp(24), Math.min(s[1] - size - dp(48), bubbleLp.y));
+    }
+
+    /**
+     * The screen changed (fold/unfold, rotation): a position saved on the bigger screen could leave the icon
+     * outside the smaller one, so the call button seemed to disappear. Pull it back on screen. Any thread.
+     */
+    void refitBubble() {
+        main.post(() -> {
+            if (bubble == null || bubbleLp == null) return;
+            clampBubble();
+            try { wm.updateViewLayout(bubble, bubbleLp); } catch (Exception ignored) { }
+        });
     }
 
     private void saveBubblePos() {
@@ -190,12 +212,12 @@ final class AssistantOverlay {
 
     boolean moveBubble(String where) {
         if (bubble == null || bubbleLp == null) return false;
-        android.util.DisplayMetrics m = ctx.getResources().getDisplayMetrics();
+        int[] s = screenWH();
         int size = dp(48);
         String w = where == null ? "" : where;
-        bubbleLp.x = w.endsWith("left") ? m.widthPixels - size - dp(6) : dp(6); // gravity END: x counts from the right
-        if (w.startsWith("top")) bubbleLp.y = m.heightPixels / 6;
-        else if (w.startsWith("middle")) bubbleLp.y = m.heightPixels * 2 / 5;
+        bubbleLp.x = w.endsWith("left") ? s[0] - size - dp(6) : dp(6); // gravity END: x counts from the right
+        if (w.startsWith("top")) bubbleLp.y = s[1] / 6;
+        else if (w.startsWith("middle")) bubbleLp.y = s[1] * 2 / 5;
         else bubbleLp.y = defaultBubbleY();
         clampBubble();
         try { wm.updateViewLayout(bubble, bubbleLp); } catch (Exception ignored) { }

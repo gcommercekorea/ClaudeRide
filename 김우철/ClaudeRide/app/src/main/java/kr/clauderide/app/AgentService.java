@@ -217,6 +217,12 @@ public class AgentService extends AccessibilityService {
         super.onDestroy();
     }
 
+    /** Fold/unfold (Galaxy Fold cover ↔ main screen) or rotation: keep the icon on the new screen. */
+    @Override public void onConfigurationChanged(android.content.res.Configuration c) {
+        super.onConfigurationChanged(c);
+        if (overlay != null) overlay.refitBubble();
+    }
+
     // ---------------------------------------------------------------- session control
 
     static final String KEY_LISTEN = "always_listen";   // listen for "클로드" when no session is open

@@ -55,6 +55,8 @@
     말이 끝나는 대로 대화를 끝냄 (`Agent.PLAYED` → `AgentService.claudeSaysItPlayed`; 유튜브 찬양을 틀었는데 안 꺼지던 사례).
 16. 작은 주황 아이콘은 `move_icon` 도구로 옮김 (스크린샷엔 안 보이니 찾지 않기). 코드: `AssistantOverlay.moveBubble`,
     기본 위치 오른쪽 아래, 끌어 옮긴 위치 기억, 화면 밖으로 못 나가게 함.
+    폴드폰을 접고 펴거나 화면을 돌리면 `AgentService.onConfigurationChanged` → `AssistantOverlay.refitBubble`이 아이콘을
+    새 화면 안으로 다시 넣음 (큰 화면 위치가 작은 화면 밖에 남아 부르는 아이콘이 사라진 것처럼 보이던 사례, Fold 기기).
 17. Claude가 누르거나 밀 때는 앱의 화면 표시(아이콘, 위쪽 막대, 자막)가 잠깐 사라지고 터치를 통과시킴
     (막대가 유튜브 검색창을 가려 누르기가 빗나가던 사례). 코드: `AssistantOverlay.clearForGesture`, `AgentService.gesture`에서 호출, 1.5초 뒤 복원.
 18. "앱 꺼 줘"는 최근 앱 화면에서 카드를 위로 밀어 닫기 (알림창 열지 않기). guidelines.md 16번.
